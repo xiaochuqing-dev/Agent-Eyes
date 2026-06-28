@@ -4,11 +4,12 @@ A backup / debug entry point. It reuses the exact same Core logic as the GUI
 and gateway — no parallel business logic.
 
 Commands:
-  agent-eyes serve [--host H] [--port P]   start the local gateway
-  agent-eyes config                         print a key-safe config summary
+  agent-eyes gui                             launch the GUI configuration center
+  agent-eyes serve [--host H] [--port P]     start the local gateway
+  agent-eyes config                          print a key-safe config summary
   agent-eyes test [--target vision|main|full]   connectivity tests
-  agent-eyes cost                           print cost statistics
-  agent-eyes extract <image> [<image> ...]  run the vision pipeline on a file
+  agent-eyes cost                            print cost statistics
+  agent-eyes extract <image> [<image> ...]   run the vision pipeline on a file
                   [--vision-level low|standard|high]
 """
 
@@ -27,6 +28,37 @@ from ..core.vision_levels import ALL_LEVELS
 
 def _print(msg: str) -> None:
     print(msg, flush=True)
+
+
+# ---------------------------------------------------------------------------
+def cmd_gui(args: argparse.Namespace) -> int:
+    """Launch the GUI configuration center.
+
+    tkinter may be unavailable on some minimal Python installs (e.g. certain
+    headless environments). We detect that and print a clear hint instead of a
+    raw traceback.
+    """
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        _print("[Agent Eyes] 未找到 tkinter。GUI 需要带 tkinter 的 Python 环境。")
+        _print("提示：")
+        _print("  - Windows / macOS 官方 Python 安装包默认含 tkinter。")
+        _print("  - Linux 请安装 python3-tk (Debian/Ubuntu) 或 python3-tkinter (Fedora)。")
+        _print("  - 也可改用 CLI: agent-eyes serve 启动网关，agent-eyes config 查看配置。")
+        return 1
+    # Import lazily so `agent-eyes serve` / `config` etc. don't pay the GUI import cost.
+    from ..gui.app import launch
+
+    _print("[Agent Eyes] 启动 GUI 配置中心 ...")
+    try:
+        launch()
+    except KeyboardInterrupt:
+        _print("\n[Agent Eyes] 已退出。")
+    except Exception as exc:  # noqa: BLE001 - never leak a raw traceback to the user
+        _print(f"[Agent Eyes] GUI 启动失败: {type(exc).__name__}: {exc}")
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +231,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Agent Eyes — 本地 AI 视觉网关 (V1.0)",
     )
     sub = p.add_subparsers(dest="command", required=True)
+
+    g = sub.add_parser("gui", help="启动 GUI 配置中心")
+    g.set_defaults(func=cmd_gui)
 
     s = sub.add_parser("serve", help="启动本地网关")
     s.add_argument("--host", default=None)

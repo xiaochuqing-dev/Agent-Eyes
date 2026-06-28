@@ -92,11 +92,25 @@ python -m pip install -e .
 
 ```bash
 # A. 启动 GUI 配置中心（推荐首次使用）
-python -m agent_eyes.gui.app
+agent-eyes gui
+#   等价于： python -m agent_eyes gui   或   python -m agent_eyes.gui.app
 
-# 或用 CLI 启动网关（已配置好时）
-python -m agent_eyes serve
+# B. 用 CLI 启动网关（已配置好时）
+agent-eyes serve
+#   等价于： python -m agent_eyes serve
+
+# C. 一键自检
+agent-eyes test --target full
 ```
+
+**Windows 用户**：可直接双击 `scripts/` 下的启动脚本，无需命令行：
+
+| 双击脚本 | 作用 |
+|---|---|
+| `scripts/start-gui.bat` | 启动 GUI 配置中心 |
+| `scripts/start-gateway.bat` | 启动本地网关（关闭窗口即停止） |
+
+脚本会自动定位到项目目录并调用 Python，无需手动 `cd`。
 
 在 GUI 中：
 1. 配置**视觉模型**（Provider / API Key / Base URL / Model / 视觉识别强度 / 网络）。
@@ -120,11 +134,12 @@ GUI 只暴露"视觉识别强度"一个选项，**不暴露** detail 和 prompt 
 ## 8. CLI 使用说明
 
 ```bash
-agent-eyes serve [--host 127.0.0.1] [--port 8866]   # 启动本地网关
-agent-eyes config                                     # 查看配置摘要（不显示完整 Key）
-agent-eyes test [--target vision|main|full]           # 测试连接
-agent-eyes cost                                       # 查看成本统计
-agent-eyes extract <image> [<image> ...]              # 单独对图片生成视觉上下文（调试）
+agent-eyes gui                                         # 启动 GUI 配置中心
+agent-eyes serve [--host 127.0.0.1] [--port 8866]      # 启动本地网关
+agent-eyes config                                      # 查看配置摘要（不显示完整 Key）
+agent-eyes test [--target vision|main|full]            # 测试连接
+agent-eyes cost                                        # 查看成本统计
+agent-eyes extract <image> [<image> ...]               # 单独对图片生成视觉上下文（调试）
               [--vision-level low|standard|high]
 ```
 
