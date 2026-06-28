@@ -1,0 +1,260 @@
+# Agent Eyes
+
+> Agent Eyes is a local AI vision gateway that lets text-based agents understand images through pluggable vision models.
+>
+> Agent Eyes 是一个本地 AI 视觉网关，通过可插拔视觉模型，为文本 Agent 提供图片理解能力。
+
+---
+
+## 1. 项目简介
+
+Agent Eyes 运行在**你自己的电脑上**，对外模拟一个 **OpenAI-compatible 模型 API 服务**，对内把"视觉模型"和"主文本模型"串起来。它的目标是让**原本没有视觉能力的文本 Agent / 文本模型**，通过外部视觉模型获得图片理解能力。
+
+你仍然在原来的 Agent（ZCode / Codex / Cherry Studio / OpenWebUI / cc-switch / 任何支持自定义 API Base URL 的客户端）里工作，不需要在 Agent Eyes 里聊天，不需要手动上传图片，不需要复制 OCR 结果。Agent Eyes 只是在本地作为"模型网关"工作。
+
+### 工作原理
+
+```
+你的客户端 (ZCode / cc-switch / Cherry Studio / OpenWebUI / ...)
+        │  (OpenAI-compatible 请求)
+        ▼
+Agent Eyes 本地网关  (http://127.0.0.1:8866/v1)
+        │
+        ├── 纯文字请求 ───────────────────► 直接转发给主模型 (DeepSeek / GLM / Custom)
+        │                                          │
+        │                                          ▼
+        │                                     返回给客户端
+        │
+        └── 图文请求 ──► 视觉模型 (MiniMax-M3 / Custom) 生成"视觉上下文包"
+                              │
+                              ▼
+                        把图片替换为视觉上下文，注入主模型
+                              │
+                              ▼
+                        主模型基于 用户问题 + 视觉上下文 做最终分析
+                              │
+                              ▼
+                        返回给客户端
+```
+
+关键点：
+- 视觉模型**只生成视觉上下文**（Visual Context Packet），**不回答用户问题**。
+- 主模型负责**最终分析**。
+- 纯文字请求**不调用视觉模型**，透明转发，延迟接近直连。
+- 主模型的 `reasoning_content` / `thinking` 会尽量透传。
+
+## 2. 适合谁使用
+
+- 用 ZCode / Codex / Cherry Studio / OpenWebUI / cc-switch 等客户端，但主模型（DeepSeek / GLM 等）本身没有视觉能力的人。
+- 想用 MiniMax-M3 等视觉模型给自己的文本 Agent "装上眼睛"，又不想换主力模型的人。
+- 注重隐私、希望所有数据只在自己电脑和自配供应商之间流转的人。
+
+## 3. 不适合谁使用
+
+- 想要云端服务、公共中转站、共享 API Key 的人（Agent Eyes 不提供）。
+- 想要一个聊天界面的人（Agent Eyes 是网关，不是聊天客户端）。
+- 客户端不支持自定义 API Base URL 的人（无法接入网关模式）。
+- 需要 Anthropic 原生协议、MCP、Hook 的人（V1.0 暂不做）。
+
+## 4. 隐私说明
+
+详见 [docs/privacy.md](docs/privacy.md)。要点：
+
+- Agent Eyes **不是公共中转站**。它运行在你自己的电脑上。
+- 你使用**自己的 API Key**。
+- 默认只监听 `127.0.0.1`，不监听 `0.0.0.0`。
+- 图片只会发送给**你自己配置的视觉模型供应商**。
+- 文本和视觉上下文只会发送给**你自己配置的主模型供应商**。
+- 默认**不保存图片、不保存完整 prompt、不保存完整模型响应**。
+- API Key 只保存在本地 `config.toml`，日志永不打印 Key，错误信息绝不包含 Key。
+- 不内置作者 API Key，不收集遥测。
+- 项目作者**不会接触**你的 Key、图片或请求内容。
+
+诚实说明：Agent Eyes 不会额外增加项目作者这个第三方，但你仍然需要信任你自己配置的模型供应商。
+
+## 5. 安装方式
+
+需要 **Python 3.11+**（推荐 3.12）。
+
+```bash
+# 1. 克隆 / 解压项目
+cd agent-eyes
+
+# 2. 安装依赖
+python -m pip install -r requirements.txt
+# 或可编辑安装（同时注册 agent-eyes 命令）
+python -m pip install -e .
+```
+
+依赖：`fastapi`、`uvicorn`、`httpx`、`Pillow`。GUI 使用 Python 自带的 `tkinter`（通常已随 Python 安装）。
+
+## 6. 快速开始
+
+```bash
+# A. 启动 GUI 配置中心（推荐首次使用）
+python -m agent_eyes.gui.app
+
+# 或用 CLI 启动网关（已配置好时）
+python -m agent_eyes serve
+```
+
+在 GUI 中：
+1. 配置**视觉模型**（Provider / API Key / Base URL / Model / 视觉识别强度 / 网络）。
+2. 配置**主模型**（Provider / API Key / Base URL / Model / 网络）。
+3. 点"测试视觉模型""测试主模型"。
+4. 点"启动本地网关"。
+5. 把接入信息复制到你的客户端。
+
+## 7. GUI 使用说明
+
+GUI 是**配置中心**，不是聊天窗口。包含 5 个标签页：
+
+- **首页 / 接入**：网关状态、启动/停止、OpenAI-compatible 接入信息（Base URL / API Key / Model）、一键复制、测试按钮、当前配置概览。
+- **视觉模型**：Provider(minimax/custom)、API Key、Base URL、Model、网络模式、视觉识别强度（**唯一**面向用户的强度选项）。
+- **主模型**：Provider(deepseek/glm/custom)、API Key、Base URL、Model、是否启用 reasoning 透传、网络模式。
+- **行为 / 隐私**：进度提示模式、日志模式(safe/debug/full)、隐私开关、成本预算、超时与缓存。
+- **日志 / 成本**：今日/累计成本、最近调用日志、清空日志。
+
+GUI 只暴露"视觉识别强度"一个选项，**不暴露** detail 和 prompt preset 的错配组合。底层 detail / prompt preset / max output 由强度自动绑定，只读展示。
+
+## 8. CLI 使用说明
+
+```bash
+agent-eyes serve [--host 127.0.0.1] [--port 8866]   # 启动本地网关
+agent-eyes config                                     # 查看配置摘要（不显示完整 Key）
+agent-eyes test [--target vision|main|full]           # 测试连接
+agent-eyes cost                                       # 查看成本统计
+agent-eyes extract <image> [<image> ...]              # 单独对图片生成视觉上下文（调试）
+              [--vision-level low|standard|high]
+```
+
+CLI 与 GUI 调用**同一套 Core 逻辑**。`extract` 支持 `--vision-level low/standard/high` 或 `compact/balanced/rich`，但不允许 `detail=high + prompt=compact` 这种错配组合。
+
+## 9. cc-switch 接入说明
+
+详见 [examples/cc-switch.md](examples/cc-switch.md)。要点：
+
+```
+Base URL: http://127.0.0.1:8866/v1
+API Key:  agent-eyes-local
+Model:    agent-eyes-main-vision
+```
+
+把这组信息作为自定义 Provider 填入 cc-switch，再由 cc-switch 同步到支持的 Agent。注意：cc-switch 是第三方工具，Agent Eyes 不依赖它但推荐搭配使用；只适用于支持自定义 API Base URL 的 Agent。
+
+## 10. ZCode / OpenAI-compatible 客户端接入说明
+
+详见 [examples/zcode.md](examples/zcode.md) 和 [examples/openwebui.md](examples/openwebui.md)。通用步骤：
+
+1. 启动 Agent Eyes 网关（GUI 或 `agent-eyes serve`）。
+2. 在客户端的"自定义模型 / 自定义 Provider / OpenAI-compatible"配置里填入上面的 Base URL / API Key / Model。
+3. 照常发文字、发图片、发图文请求。纯文字透明转发；图文自动走视觉预处理。
+
+## 11. Provider 配置说明
+
+### 视觉 Provider
+
+| Provider | 默认 Base URL | 默认 Model | 协议 |
+|---|---|---|---|
+| MiniMax-M3 | `https://api.minimaxi.com/v1` | `MiniMax-M3` | OpenAI-compatible vision chat |
+| Custom | 用户填写 | 用户填写 | OpenAI-compatible |
+
+### 主模型 Provider
+
+| Provider | 默认 Base URL | Model |
+|---|---|---|
+| DeepSeek | `https://api.deepseek.com` | 用户填写（如 `deepseek-chat`） |
+| GLM | `https://open.bigmodel.cn/api/paas/v4` | 用户填写 |
+| Custom | 用户填写 | 用户填写 |
+
+Provider 层接收统一的 `vision_level`，内部映射到 `provider_detail` / `prompt_preset` / `max_vision_output`，上层 UI 不自行拼凑底层参数。
+
+> **已测试 Provider**：MiniMax-M3（视觉）、DeepSeek（主模型）。
+> **理论兼容 Provider**：GLM、其他 OpenAI-compatible 视觉/文本端点。
+> **未测试 Provider**：通过 Custom 配置自行接入。Agent Eyes 不承诺所有 Provider 都已实测。
+
+## 12. 视觉识别强度说明
+
+普通用户只看到一个选项，内部强绑定（不可错配）：
+
+| 强度 | detail | prompt preset | max output | 适用 |
+|---|---|---|---|---|
+| **低成本** (low) | low | compact | 1200~1500 | 更快、更省，普通图片理解 |
+| **标准** (standard, 推荐) | default | balanced | 2000~2500 | 兼顾质量和成本 |
+| **高精度** (high) | high | rich | 3500~5000 | 更慢、更贵，复杂/密集内容，**需显式选择** |
+
+这样避免"选了低成本却底层用 high detail + rich prompt"导致的成本/质量错配。V1.0 不开放专家错配配置。
+
+## 13. 成本控制说明
+
+- 记录视觉/主模型调用 token，估算各自成本，显示本次与累计成本。
+- 支持软预算（接近提醒）与硬预算（超出阻止高精度视觉调用）。
+- MiniMax 等价格写成**配置常量**（在 GUI 行为页 / `config.toml` 的 `[pricing]` 段），方便修改，不写死在逻辑中。
+- 日志默认只记录安全元数据（时间/provider/model/是否含图/强度/detail/preset/token/成本/成功失败/错误类型）。
+- 三种日志模式：`safe`（默认，仅元数据）、`debug`（+视觉上下文，不存图）、`full`（+完整请求响应，含敏感信息，开启前会警告）。
+
+## 14. 网络代理说明
+
+链路分两段：
+
+- **第一段**（客户端 → Agent Eyes）：固定 `http://127.0.0.1:8866`，**不走代理**。
+- **第二段**（Agent Eyes → 供应商）：按 Provider 单独配置：
+  - `direct`：直连，不用系统代理（国内 MiniMax/DeepSeek/GLM 默认建议）。
+  - `system`：跟随系统代理（海外供应商可选）。
+  - `manual`：手动填写 HTTP/HTTPS 代理。
+  - `none`：明确禁用代理。
+
+GUI / CLI `test` 提供连接测试，并显示最近一次错误与排查提示。
+
+## 15. 常见问题
+
+- **端口被占用？** 换端口（`--port` 或 GUI 首页 Base URL）或关闭占用程序。
+- **客户端连不上网关？** 检查：1) 是否已 `serve`；2) Base URL 是否 `http://127.0.0.1:8866/v1`；3) 防火墙；4) 代理软件是否错误代理了 `127.0.0.1`。
+- **视觉模型返回不是 JSON？** Agent Eyes 会检测并最多重试一次（加强约束），仍失败则拦截、不注入主模型。
+- **视觉模型越权直接回答了？** 已实现越权检测：保留客观视觉证据字段，丢弃结论性内容，必要时重试，绝不把越权内容注入主模型。
+- **高精度被阻止？** 累计成本超过硬预算时会阻止高精度视觉调用。调高硬预算或改用低成本/标准模式。
+- **同一张图重复收费？** 默认按图片哈希缓存视觉上下文（不存原图），可在 GUI 关闭/清空。
+
+## 16. 故障排查
+
+详见 [docs/troubleshooting.md](docs/troubleshooting.md)。
+
+```bash
+# 一步自检
+agent-eyes test --target full
+# 查看配置
+agent-eyes config
+# 查看成本与日志
+agent-eyes cost
+```
+
+## 17. 开发路线图
+
+**V1.0（当前）**：OpenAI-compatible 网关、GUI 配置中心、CLI、MiniMax-M3 视觉 Provider、DeepSeek/GLM/Custom 主模型 Provider、视觉上下文包、三档强度强绑定、越权检测、成本统计、隐私优先、流式 + reasoning 透传。
+
+**V2.0+（计划，不在本版范围）**：Anthropic-compatible 网关、MCP、Hook、专家模式（detail/preset 独立配置 + 错配警告）、完整打包 exe、插件市场、第三个调度模型、云端/多用户等。
+
+## 18. 项目结构
+
+```
+agent-eyes/
+  README.md  LICENSE  .gitignore  pyproject.toml  requirements.txt
+  src/agent_eyes/
+    __init__.py  main.py  __main__.py
+    core/        router  vision_pipeline  prompt_presets  vision_levels  cost  privacy  overreach  cache
+    gateway/     openai_gateway  stream  models  errors
+    providers/   base  vision_provider  main_provider
+    config/      settings  storage
+    gui/         app  pages/
+    cli/         commands
+    logs/        usage_logger
+    utils/       image  proxy  security
+  examples/  cc-switch.md  zcode.md  openwebui.md
+  docs/       privacy.md  troubleshooting.md
+```
+
+设计原则：Core 逻辑独立；Gateway / CLI / GUI 都只调用 Core，不写各自的业务逻辑；三份视觉 prompt 固化内置；视觉强度统一管理底层绑定。
+
+## License
+
+MIT

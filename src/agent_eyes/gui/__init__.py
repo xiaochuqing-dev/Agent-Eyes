@@ -1,0 +1,1 @@
+"""GUI configuration center (tkinter)."""

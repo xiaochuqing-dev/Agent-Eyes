@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-eyes"
+version = "1.0.0"
+description = "Agent Eyes is a local AI vision gateway that lets text-based agents understand images through pluggable vision models."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Agent Eyes" }]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "httpx>=0.27",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+agent-eyes = "agent_eyes.cli.commands:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_eyes = ["py.typed"]

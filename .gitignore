@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Agent Eyes local secrets & runtime data
+# IMPORTANT: config.toml may contain API Keys — never commit it.
+.env
+*.env
+config.toml
+*.local.toml
+logs/
+*.log
+*.db
+*.sqlite*
+~/.agent-eyes/
+.agent-eyes/
+data/usage.jsonl
+
+# Image / cache runtime
+cache/
+*.png.bak
+*.jpg.bak
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

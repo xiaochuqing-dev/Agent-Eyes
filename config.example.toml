@@ -1,0 +1,81 @@
+# ============================================================
+# Agent Eyes 配置示例 (config.example.toml)
+# ============================================================
+# 这是示例文件，不含任何真实 API Key，可以安全提交到 Git。
+#
+# 使用方法：
+#   1. 复制本文件为 config.toml（放在项目根目录，或 %USERPROFILE%\.agent-eyes\config.toml）
+#   2. 填入你自己的 API Key
+#   3. config.toml 已被 .gitignore 排除，不会被提交，请勿手动加入 Git
+#
+# 隐私提醒：config.toml 包含敏感信息（API Key），请妥善保管，
+#           不要分享、不要上传到公共仓库、不要截图完整内容。
+# ============================================================
+
+# 视觉识别强度：唯一面向用户的强度选项，内部强绑定底层 detail / prompt preset / max output。
+# 可选值：low (低成本) | standard (标准, 推荐) | high (高精度, 更慢更贵, 需显式选择)
+vision_level = "standard"
+
+[local]
+# 本地网关身份（第一段链路，固定不走代理）
+host = "127.0.0.1"
+port = 8866
+api_key = "agent-eyes-local"
+model = "agent-eyes-main-vision"
+
+[vision]
+# 视觉模型 Provider：只生成视觉上下文，不回答用户问题。
+# provider 可选：minimax | custom
+provider = "minimax"
+api_key = ""                       # <- 填入你自己的 MiniMax API Key
+base_url = "https://api.minimaxi.com/v1"
+model = "MiniMax-M3"
+enable_reasoning = false           # 视觉模型 thinking 默认关闭
+# 网络模式（第二段链路）：direct | system | manual | none
+net_mode = "direct"
+manual_proxy = ""                  # 仅 net_mode = "manual" 时生效，如 http://127.0.0.1:7890
+
+[main]
+# 主模型 Provider：负责最终分析，Agent Eyes 会尽量透传 reasoning / thinking。
+# provider 可选：deepseek | glm | custom
+provider = "deepseek"
+api_key = ""                       # <- 填入你自己的 DeepSeek API Key
+base_url = "https://api.deepseek.com"
+model = "deepseek-chat"
+enable_reasoning = true            # 是否透传 thinking / reasoning
+net_mode = "direct"
+manual_proxy = ""
+
+[behavior]
+# 进度提示：compact (默认, 图文请求显示极简进度) | off
+progress_mode = "compact"
+# 日志模式：safe (默认, 仅元数据) | debug (+视觉上下文) | full (+完整请求响应, 含敏感信息, 慎用)
+log_mode = "safe"
+# 隐私开关（默认全关，最安全）
+save_full_prompt = false
+save_images = false
+save_full_response = false
+
+[budget]
+# 成本预算（CNY，0 = 不限）
+# soft_budget：接近时 GUI 提醒改用低成本/标准模式
+# hard_budget：超出时阻止 high（高精度）视觉调用，除非调高预算
+soft_budget = 0.0
+hard_budget = 0.0
+
+[pricing]
+# 价格常量（CNY / 1M tokens），可自行修改，不写死在逻辑里。
+price_vision_input = 1.0
+price_vision_output = 3.0
+price_main_input = 1.0
+price_main_output = 8.0
+
+[timeouts]
+# 超时（秒）
+vision_timeout = 30.0
+main_timeout = 120.0
+
+[cache]
+# 视觉结果缓存：按图片哈希缓存视觉上下文（不存原图），同一张图不重复付费。
+enabled = true
+max_entries = 64
