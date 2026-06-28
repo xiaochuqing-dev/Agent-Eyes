@@ -103,7 +103,7 @@ class Router:
                     content="",
                     model=model,
                     error=vres.error,
-                    error_kind="vision_error",
+                    error_kind=vres.error_kind or "provider_error",
                     had_images=True,
                     vision_used=False,
                 )
@@ -171,7 +171,7 @@ class Router:
                 if progress_on:
                     yield {"progress": p}
             if vres.error:
-                yield {"error": vres.error, "error_kind": "vision_error"}
+                yield {"error": vres.error, "error_kind": vres.error_kind or "provider_error"}
                 return
             forward_messages = vres.rewritten_messages
         else:
@@ -213,6 +213,13 @@ class Router:
         kind: str = "",
     ) -> None:
         cost_cny = self.cost.estimate("main", pt, ct)
+        # error_kind must be a stable English enum (spec fix 7.6); Chinese
+        # explanation goes into message, not error_kind.
+        ek = ""
+        msg = ""
+        if not success:
+            ek = kind or "provider_error"
+            msg = error or ""
         call = CallCost(
             role="main",
             provider=self.settings.main.provider,
@@ -224,7 +231,8 @@ class Router:
             had_image=had_images,
             vision_level=self.settings.vision_level,
             success=success,
-            error_kind=(kind or error)[:80] if not success else "",
+            error_kind=ek,
+            message=msg,
         )
         self.cost.record(call)
         self.logger.log_call(call)

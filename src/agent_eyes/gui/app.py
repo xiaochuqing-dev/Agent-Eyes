@@ -1164,20 +1164,43 @@ class AgentEyesApp:
         entries = ctx.logger.read_recent(limit=80)
         self.log_text.configure(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
+        # Tag-based coloring for clear success/fail markers (spec 8.2).
+        self.log_text.tag_configure("ok", foreground=COLOR_OK)
+        self.log_text.tag_configure("fail", foreground=COLOR_ERR)
+        self.log_text.tag_configure("warn", foreground=COLOR_WARN)
+        self.log_text.tag_configure("muted", foreground="#9aa1ab")
         if not entries:
             self.log_text.insert(tk.END, "(暂无日志)\n")
         for e in entries:
             role = e.get("role", "?")
-            ok = "✓" if e.get("success") else "✗"
+            success = bool(e.get("success"))
+            mark = "✓" if success else "✗"
+            tag = "ok" if success else "fail"
             ts = e.get("timestamp", "")
             cost = e.get("cost_cny", 0)
             pt = e.get("prompt_tokens", 0)
             ct = e.get("completion_tokens", 0)
-            err = e.get("error_kind", "")
-            line = f"{ts} [{role}] {ok} in={pt} out={ct} cost={cost}"
-            if err:
-                line += f" err={err}"
-            self.log_text.insert(tk.END, line + "\n")
+            lvl = e.get("vision_level", "")
+            partial = e.get("partial", False)
+            ek = e.get("error_kind", "")
+            wk = e.get("warning_kind", "none")
+            msg = e.get("message", "")
+            line = f"{ts} [{role}] "
+            self.log_text.insert(tk.END, line)
+            self.log_text.insert(tk.END, mark, tag)
+            extra = f" {lvl} in={pt} out={ct} cost={cost}"
+            if partial:
+                self.log_text.insert(tk.END, extra + " ", "muted")
+                self.log_text.insert(tk.END, "(partial)", "warn")
+            else:
+                self.log_text.insert(tk.END, extra, "muted")
+            if not success and ek and ek != "success":
+                self.log_text.insert(tk.END, f"  {ek}", "fail")
+            if wk and wk not in ("none", ""):
+                self.log_text.insert(tk.END, f"  {wk}", "warn")
+            if msg:
+                self.log_text.insert(tk.END, f"  {msg}")
+            self.log_text.insert(tk.END, "\n")
         self.log_text.see(tk.END)
         self.log_text.configure(state=tk.DISABLED)
 

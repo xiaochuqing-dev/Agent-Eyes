@@ -25,7 +25,14 @@ from typing import Any, Callable
 from ..config.settings import Settings
 from ..core.cache import VisionCache
 from ..core.cost import CallCost, CostTracker
-from ..core.overreach import RETRY_CONSTRAINT, inspect, parse_packet
+from ..core.overreach import (
+    EK_PROVIDER_ERROR,
+    EK_SUCCESS,
+    EK_UNKNOWN_ERROR,
+    RETRY_CONSTRAINT,
+    ParseResult,
+    inspect,
+)
 from ..core.privacy import PrivacyGate
 from ..core.prompt_presets import get_preset
 from ..core.vision_levels import VisionLevelBinding, get_binding
@@ -54,6 +61,10 @@ class VisionResult:
     image_count: int = 0
     used_cache: bool = False
     overreach_blocked: bool = False
+    # Spec fix section 6/7: track partial recovery + stable warning enum.
+    partial: bool = False
+    warning_kind: str = "none"
+    error_kind: str = "success"
 
 
 # The injected context block is a system message so the main model treats it as
@@ -196,76 +207,87 @@ class VisionPipeline:
                 progress("[Agent Eyes] 视觉上下文已生成（命中缓存），正在交给主模型分析……")
             return result
 
-        # --- Call vision model (with one allowed retry on overreach) ---
+        # --- Call vision model (with one allowed retry on hard failure) ---
         user_text = _collect_user_text(messages)
         prompt = get_preset(binding.prompt_preset)
         provider = make_vision_provider(self.settings.vision)
 
-        call_result, packet, overreach_blocked, err = self._call_with_retry(
+        call_result, parse_res = self._call_with_retry(
             provider, prompt, user_text, refs, binding
         )
         result.vision_call = call_result
-        result.overreach_blocked = overreach_blocked
 
-        if err is not None:
-            result.error = err
-            self._log_vision(call_result, binding, refs, success=False, error=err)
+        if call_result is None:
+            # Technical failure to even reach the provider.
+            result.error = parse_res.message if parse_res else "视觉模型调用失败。"
+            result.error_kind = parse_res.error_kind if parse_res else EK_PROVIDER_ERROR
+            self._log_vision(None, binding, refs, parse_res)
             return result
 
-        if packet is None:
-            result.error = "视觉模型未能生成可用的视觉上下文。"
-            self._log_vision(call_result, binding, refs, success=False, error=result.error)
+        # Usable packet (full success OR partial recovery OR overreach-cleaned).
+        if parse_res.usable and parse_res.packet is not None:
+            packet = parse_res.packet
+            result.packet = packet
+            result.partial = parse_res.partial
+            result.warning_kind = parse_res.warning_kind
+            result.error_kind = EK_SUCCESS if not parse_res.partial else parse_res.error_kind
+            result.overreach_blocked = parse_res.overreach_cleaned
+            self.cache.put(image_hashes, packet)
+            result.rewritten_messages = _replace_images_with_context(
+                messages, _format_packet_for_main_model(packet)
+            )
+            self._log_vision(call_result, binding, refs, parse_res)
+            if progress:
+                tag = "（部分容错）" if parse_res.partial else ("（已清洗越权）" if parse_res.overreach_cleaned else "")
+                progress(f"[Agent Eyes] 视觉上下文已生成{tag}，正在交给主模型分析……")
             return result
 
-        # --- Cache the context (NOT the image) and log ---
-        self.cache.put(image_hashes, packet)
-        result.packet = packet
-        result.rewritten_messages = _replace_images_with_context(
-            messages, _format_packet_for_main_model(packet)
-        )
-        self._log_vision(call_result, binding, refs, success=True, packet=packet)
-
-        if progress:
-            progress("[Agent Eyes] 视觉上下文已生成，正在交给主模型分析……")
+        # Not usable at all — surface the stable error_kind + message.
+        result.error = parse_res.message
+        result.error_kind = parse_res.error_kind
+        self._log_vision(call_result, binding, refs, parse_res)
         return result
 
     # ------------------------------------------------------------------
     def _call_with_retry(
         self, provider, prompt, user_text, refs, binding
-    ):
-        """Call vision model; retry once on overreach. Returns
-        (call_result, packet_or_None, overreach_blocked, error_or_None)."""
+    ) -> tuple[ProviderCallResult | None, ParseResult]:
+        """Call the vision model; on a *hard* parse failure, retry once.
+
+        Per spec fix section 5/6: we do NOT retry just because of overreach —
+        overreach is cleaned in place and the objective fields are kept. We only
+        retry when the output is completely unparseable, and only once.
+        Returns (call_result_or_None, parse_result).
+        """
         first = self._safe_vision_call(provider, prompt, user_text, refs, binding)
         if isinstance(first, str):
-            return None, None, False, first
+            pr = ParseResult(
+                packet=None,
+                error_kind=EK_PROVIDER_ERROR,
+                warning_kind="none",
+                message=first,
+                parse_error_detail=first[:200],
+            )
+            return None, pr
         call_result = first
-
         verdict = inspect(call_result.content)
-        if verdict.parsed and verdict.packet is not None and not verdict.overreach_detected:
-            return call_result, verdict.packet, False, None
+        if verdict.usable:
+            return call_result, verdict
 
-        # Either not parsed, or overreach detected -> one retry with stronger
-        # constraint (spec 11.2).
-        if verdict.overreach_detected:
-            self.logger.debug("视觉模型越权已拦截，重试一次（加强约束）。")
+        # Hard failure — one retry with a stronger constraint (spec 11.2).
+        self.logger.debug("视觉模型输出无法直接解析，重试一次（加强约束）。")
         retried = self._safe_vision_call(
             provider, prompt + RETRY_CONSTRAINT, user_text, refs, binding
         )
         if isinstance(retried, str):
-            # Retry failed technically; fall back to first result if it parsed.
-            if verdict.parsed and verdict.packet is not None:
-                return call_result, verdict.packet, True, None
-            return call_result, None, True, retried
+            # Retry itself failed technically; keep the first verdict.
+            return call_result, verdict
         call_result2 = retried
         verdict2 = inspect(call_result2.content)
-        if verdict2.parsed and verdict2.packet is not None and not verdict2.overreach_detected:
-            return call_result2, verdict2.packet, True, None
-        # Still bad after retry: keep objective fields if we have any packet,
-        # else fail (spec 11.4: don't inject overreach into main model).
-        packet = verdict2.packet or verdict.packet
-        if packet is None:
-            return call_result2, None, True, "视觉模型输出持续越权或无法解析，已拦截，未注入主模型。"
-        return call_result2, packet, True, None
+        if verdict2.usable:
+            return call_result2, verdict2
+        # Still unusable after retry — return the better of the two verdicts.
+        return call_result2, (verdict2 if verdict2.packet else verdict)
 
     def _safe_vision_call(self, provider, prompt, user_text, refs, binding):
         try:
@@ -273,7 +295,7 @@ class VisionPipeline:
         except ProviderError as exc:
             return str(exc)
         except Exception as exc:  # noqa: BLE001
-            return f"视觉模型调用失败: {type(exc).__name__}"
+            return f"视觉模型调用失败: {type(exc).__name__}: {exc}"
 
     # ------------------------------------------------------------------
     def _log_vision(
@@ -281,14 +303,15 @@ class VisionPipeline:
         call_result: ProviderCallResult | None,
         binding: VisionLevelBinding,
         refs,
-        success: bool,
-        error: str = "",
-        packet: dict[str, Any] | None = None,
+        parse_res: ParseResult,
     ) -> None:
         usage = call_result.usage if call_result else {}
         pt = int(usage.get("prompt_tokens", 0))
         ct = int(usage.get("completion_tokens", 0))
         cost_cny = self.cost.estimate("vision", pt, ct) if call_result else 0.0
+
+        # success=true when we produced a usable (full or partial) packet.
+        success = parse_res.usable and parse_res.packet is not None
         call = CallCost(
             role="vision",
             provider=self.settings.vision.provider,
@@ -300,10 +323,40 @@ class VisionPipeline:
             had_image=True,
             vision_level=binding.level,
             success=success,
-            error_kind=error[:80] if error else "",
+            # Stable English enum — never a Chinese long sentence (spec fix 7.6).
+            error_kind=parse_res.error_kind,
         )
+        # Attach the new structured fields the logger understands (spec fix 7).
+        call.warning_kind = parse_res.warning_kind
+        call.message = parse_res.message
+        call.partial = parse_res.partial
         self.cost.record(call)
-        self.logger.log_call(call, visual_context=packet if success and self.privacy.may_log_visual_context() else None)
+
+        # What may be logged alongside: visual context only in debug/full and
+        # only on success; never the raw image; never an API key.
+        visual_context = (
+            parse_res.packet
+            if success and self.privacy.may_log_visual_context()
+            else None
+        )
+        # Debug-only detail (spec fix 9): parse_error_detail, codeblock flag,
+        # a short raw-output preview — no keys, no full base64 image.
+        debug_detail = None
+        if self.settings.log_mode in ("debug", "full") and call_result is not None:
+            raw_preview = (call_result.content or "")[:500]
+            debug_detail = {
+                "warning_kind": parse_res.warning_kind,
+                "parse_error_detail": parse_res.parse_error_detail,
+                "had_codeblock": parse_res.had_codeblock,
+                "partial_recovery": parse_res.partial,
+                "overreach_cleaned": parse_res.overreach_cleaned,
+                "raw_output_preview": raw_preview,
+            }
+        self.logger.log_call(
+            call,
+            visual_context=visual_context,
+            debug_detail=debug_detail,
+        )
 
     # ------------------------------------------------------------------
     # Debug helpers

@@ -43,12 +43,13 @@ LEVEL_ALIASES: dict[str, str] = {
 
 ALL_LEVELS = (LEVEL_LOW, LEVEL_STANDARD, LEVEL_HIGH)
 
-# Spec section 9: max_vision_output is a range. We pick a concrete midpoint
-# value per level so the provider has a deterministic number to send, while
-# documenting the allowed band for V2.0 expert tuning.
+# Spec fix section 3: max_vision_output is a range. We pick a concrete value
+# per level so the provider has a deterministic number to send. Values raised
+# modestly from the original (low 1300->1800, standard 2300->3200) per the fix
+# spec, while still bounded — NOT a brute-force blow-up to 5000+/8000+.
 MAX_VISION_OUTPUT_BAND: dict[str, tuple[int, int]] = {
-    LEVEL_LOW: (1200, 1500),
-    LEVEL_STANDARD: (2000, 2500),
+    LEVEL_LOW: (1500, 2000),
+    LEVEL_STANDARD: (2800, 3500),
     LEVEL_HIGH: (3500, 5000),
 }
 
@@ -67,6 +68,7 @@ class VisionLevelBinding:
     max_vision_output: int  # concrete token cap within the band
     vision_thinking: bool  # always False in V1.0 (spec section 9)
     progress_mode: str  # "compact" in V1.0
+    temperature: float = 0.0  # spec fix 3: deterministic output, 0 for all levels
 
     @property
     def output_band(self) -> tuple[int, int]:
@@ -81,17 +83,19 @@ _BINDINGS: dict[str, VisionLevelBinding] = {
         level=LEVEL_LOW,
         provider_detail="low",
         prompt_preset="compact",
-        max_vision_output=1300,
+        max_vision_output=1800,
         vision_thinking=False,
         progress_mode="compact",
+        temperature=0.0,
     ),
     LEVEL_STANDARD: VisionLevelBinding(
         level=LEVEL_STANDARD,
         provider_detail="default",
         prompt_preset="balanced",
-        max_vision_output=2300,
+        max_vision_output=3200,
         vision_thinking=False,
         progress_mode="compact",
+        temperature=0.0,
     ),
     LEVEL_HIGH: VisionLevelBinding(
         level=LEVEL_HIGH,
@@ -100,6 +104,7 @@ _BINDINGS: dict[str, VisionLevelBinding] = {
         max_vision_output=4200,
         vision_thinking=False,
         progress_mode="compact",
+        temperature=0.0,
     ),
 }
 

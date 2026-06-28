@@ -76,11 +76,11 @@ class VisionProvider(BaseProvider):
         messages = self.build_vision_messages(
             system_prompt, user_text, images, binding
         )
-        # max_tokens is bound to the level; vision thinking is always disabled.
+        # max_tokens + temperature are bound to the level; vision thinking disabled.
         return self.complete(
             messages,
             max_tokens=binding.max_vision_output,
-            temperature=0.2,
+            temperature=getattr(binding, "temperature", 0.0),
         )
 
 

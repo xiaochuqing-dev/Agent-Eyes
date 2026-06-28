@@ -29,8 +29,12 @@ class CallCost:
     had_image: bool
     vision_level: str
     success: bool
-    error_kind: str = ""
+    error_kind: str = ""  # stable English enum (spec fix 7.6)
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    # Spec fix section 7: non-fatal warnings + Chinese message + partial flag.
+    warning_kind: str = "none"
+    message: str = ""
+    partial: bool = False
 
 
 class CostTracker:
