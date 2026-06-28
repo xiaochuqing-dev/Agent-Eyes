@@ -177,6 +177,62 @@ class AgentEyesApp:
         style.configure("Vertical.TScrollbar", background=COLOR_BG, troughcolor=COLOR_BG, bordercolor=COLOR_BG, arrowcolor=COLOR_MUTED)
         style.configure("Horizontal.TScrollbar", background=COLOR_BG, troughcolor=COLOR_BG, bordercolor=COLOR_BG, arrowcolor=COLOR_MUTED)
 
+    def _scrollable_frame(self, parent: ttk.Frame, padding: int = 12) -> ttk.Frame:
+        """Wrap a tab's content in a scrollable canvas.
+
+        Tab content can be taller than the visible area at high DPI (e.g. the
+        行为/隐私 tab stacks several cards). Without scrolling the bottom rows
+        — and even the root status bar — get pushed off-screen. This puts the
+        real content frame inside a Canvas with a vertical scrollbar, and keeps
+        the inner frame's width tracking the canvas so wrapping stays correct.
+        """
+        container = ttk.Frame(parent)
+        container.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(
+            container,
+            background=COLOR_BG,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        vsb = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = ttk.Frame(canvas, padding=padding)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        # Keep the inner frame as wide as the canvas (no horizontal scroll needed).
+        def _on_canvas_configure(event):
+            canvas.itemconfigure(window_id, width=event.width)
+
+        # Update scrollregion when inner content changes size.
+        def _on_inner_configure(event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        canvas.bind("<Configure>", _on_canvas_configure)
+        inner.bind("<Configure>", _on_inner_configure)
+
+        # Mouse-wheel scrolling (Windows: delta; binds to canvas + children).
+        def _on_wheel(event):
+            # Respond only when content actually overflows.
+            if canvas.yview() == (0.0, 1.0):
+                return
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def _bind_wheel(widget):
+            widget.bind("<MouseWheel>", _on_wheel)
+            for child in widget.winfo_children():
+                _bind_wheel(child)
+
+        # Bind after children are realized.
+        canvas.after(100, lambda: _bind_wheel(canvas))
+        inner.bind("<Map>", lambda _e: _bind_wheel(inner))
+
+        return inner
+
     def _build_notebook(self):
         self.nb = ttk.Notebook(self.root)
         self.nb.pack(fill="both", expand=True, padx=8, pady=8)
@@ -203,8 +259,7 @@ class AgentEyesApp:
     # HOME / ACCESS
     # ==================================================================
     def _build_home(self, parent):
-        f = ttk.Frame(parent, padding=12)
-        f.pack(fill="both", expand=True)
+        f = self._scrollable_frame(parent)
 
         ttk.Label(f, text="Agent Eyes", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
@@ -273,8 +328,7 @@ class AgentEyesApp:
     # VISION PROVIDER + LEVEL
     # ==================================================================
     def _build_vision(self, parent):
-        f = ttk.Frame(parent, padding=12)
-        f.pack(fill="both", expand=True)
+        f = self._scrollable_frame(parent)
         ttk.Label(f, text="视觉模型 Provider", style="H2.TLabel").pack(anchor="w")
         ttk.Label(
             f,
@@ -331,8 +385,7 @@ class AgentEyesApp:
     # MAIN PROVIDER
     # ==================================================================
     def _build_main(self, parent):
-        f = ttk.Frame(parent, padding=12)
-        f.pack(fill="both", expand=True)
+        f = self._scrollable_frame(parent)
         ttk.Label(f, text="主模型 Provider", style="H2.TLabel").pack(anchor="w")
         ttk.Label(
             f,
@@ -365,8 +418,7 @@ class AgentEyesApp:
     # BEHAVIOR / PRIVACY / BUDGET
     # ==================================================================
     def _build_behavior(self, parent):
-        f = ttk.Frame(parent, padding=12)
-        f.pack(fill="both", expand=True)
+        f = self._scrollable_frame(parent)
 
         ttk.Label(f, text="行为与隐私", style="H2.TLabel").pack(anchor="w")
         ttk.Label(
@@ -418,8 +470,7 @@ class AgentEyesApp:
     # LOGS / COST
     # ==================================================================
     def _build_logs(self, parent):
-        f = ttk.Frame(parent, padding=12)
-        f.pack(fill="both", expand=True)
+        f = self._scrollable_frame(parent)
 
         costf = ttk.LabelFrame(f, text="成本", padding=10)
         costf.pack(fill="x", pady=4)
