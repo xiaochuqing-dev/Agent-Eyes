@@ -93,6 +93,7 @@ class AgentEyesApp:
         self._build_notebook()
         self._build_status_bar()
         self._refresh_from_settings()
+        self._start_auto_refresh()  # spec 1.4: poll gateway status every ~4s
 
     # ------------------------------------------------------------------
     def _build_style(self):
@@ -273,13 +274,23 @@ class AgentEyesApp:
         ctrl = ttk.LabelFrame(f, text="本地网关", padding=10)
         ctrl.pack(fill="x", pady=4)
         self.gw_status_var = tk.StringVar(value="未运行")
-        ttk.Label(ctrl, text="状态:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Label(ctrl, text="网关状态:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
         self.gw_status_label = ttk.Label(ctrl, textvariable=self.gw_status_var, foreground=COLOR_MUTED)
         self.gw_status_label.grid(row=0, column=1, sticky="w", padx=4)
         self.start_btn = ttk.Button(ctrl, text="启动本地网关", command=self.on_start, style="Accent.TButton")
         self.start_btn.grid(row=0, column=2, padx=8)
         self.stop_btn = ttk.Button(ctrl, text="停止网关", command=self.on_stop, state=tk.DISABLED, style="Danger.TButton")
         self.stop_btn.grid(row=0, column=3)
+        ttk.Button(ctrl, text="刷新网关状态", command=self.refresh_gateway_status).grid(row=0, column=4, padx=4)
+
+        # Health / model / last-error readout (updated by refresh_gateway_status)
+        self.gw_health_var = tk.StringVar(value="健康检查: 未知")
+        self.gw_model_var = tk.StringVar(value="当前模型: 未知")
+        self.gw_err_var = tk.StringVar(value="")
+        ttk.Label(ctrl, textvariable=self.gw_health_var, style="Muted.TLabel").grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(ctrl, textvariable=self.gw_model_var, style="Muted.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", padx=4)
+        self.gw_err_label = ttk.Label(ctrl, textvariable=self.gw_err_var, foreground=COLOR_ERR)
+        self.gw_err_label.grid(row=3, column=0, columnspan=5, sticky="w", padx=4)
 
         # Access info
         info = ttk.LabelFrame(f, text="OpenAI-compatible 接入信息", padding=10)
@@ -371,7 +382,12 @@ class AgentEyesApp:
             anchor="w", pady=(8, 0)
         )
 
-        ttk.Button(f, text="测试视觉模型", command=lambda: self.run_test("vision")).pack(anchor="w", pady=8)
+        # Page actions: save / test / refresh (spec section 2).
+        vacts = ttk.Frame(f)
+        vacts.pack(fill="x", pady=8)
+        ttk.Button(vacts, text="保存配置", command=self.on_save, style="Accent.TButton").pack(side="left")
+        ttk.Button(vacts, text="测试视觉模型", command=lambda: self.run_test("vision")).pack(side="left", padx=6)
+        ttk.Button(vacts, text="刷新当前配置", command=self._refresh_from_settings).pack(side="left")
 
     def on_level_change(self):
         self.level_detail_var.set("底层绑定: " + describe_level(self.vision_level.get()))
@@ -412,7 +428,12 @@ class AgentEyesApp:
         self._combo(form, "网络模式:", self.m_net, list(ALL_NET_MODES), 5)
         self._entry(form, "手动代理 (manual 时生效):", self.m_proxy, 6)
 
-        ttk.Button(f, text="测试主模型", command=lambda: self.run_test("main")).pack(anchor="w", pady=8)
+        # Page actions: save / test / refresh (spec section 3).
+        macts = ttk.Frame(f)
+        macts.pack(fill="x", pady=8)
+        ttk.Button(macts, text="保存配置", command=self.on_save, style="Accent.TButton").pack(side="left")
+        ttk.Button(macts, text="测试主模型", command=lambda: self.run_test("main")).pack(side="left", padx=6)
+        ttk.Button(macts, text="刷新当前配置", command=self._refresh_from_settings).pack(side="left")
 
     # ==================================================================
     # BEHAVIOR / PRIVACY / BUDGET
@@ -466,6 +487,15 @@ class AgentEyesApp:
         self._entry(ef, "主模型超时 (秒):", self.main_timeout, 1)
         self._check(ef, "启用视觉结果缓存 (按图片哈希, 不存原图)", self.cache_enabled, 2)
 
+        # Page actions (spec section 4): save / refresh / open config dir / clear cache / clear logs.
+        bacts = ttk.Frame(f)
+        bacts.pack(fill="x", pady=10)
+        ttk.Button(bacts, text="保存配置", command=self.on_save, style="Accent.TButton").pack(side="left")
+        ttk.Button(bacts, text="刷新当前配置", command=self._refresh_from_settings).pack(side="left", padx=6)
+        ttk.Button(bacts, text="打开配置目录", command=self.open_config_dir).pack(side="left", padx=6)
+        ttk.Button(bacts, text="清空缓存", command=self.clear_cache).pack(side="left", padx=6)
+        ttk.Button(bacts, text="清空日志", command=self.clear_logs).pack(side="left")
+
     # ==================================================================
     # LOGS / COST
     # ==================================================================
@@ -476,11 +506,18 @@ class AgentEyesApp:
         costf.pack(fill="x", pady=4)
         self.cost_var = tk.StringVar(value="今日: 0 | 累计: 0 CNY")
         ttk.Label(costf, textvariable=self.cost_var, font=("", 11, "bold")).pack(anchor="w")
-        ttk.Button(costf, text="刷新", command=self.refresh_cost).pack(side="left", pady=4)
-        ttk.Button(costf, text="清空日志", command=self.clear_logs).pack(side="left", padx=4)
+        cost_acts = ttk.Frame(costf)
+        cost_acts.pack(fill="x", pady=4)
+        ttk.Button(cost_acts, text="刷新成本统计", command=self.refresh_cost).pack(side="left")
+        ttk.Button(cost_acts, text="重置成本统计", command=self.reset_cost).pack(side="left", padx=6)
 
         logf = ttk.LabelFrame(f, text="最近调用日志", padding=10)
         logf.pack(fill="both", expand=True, pady=4)
+        log_acts = ttk.Frame(logf)
+        log_acts.pack(fill="x", pady=(0, 6))
+        ttk.Button(log_acts, text="刷新日志", command=self.refresh_logs).pack(side="left")
+        ttk.Button(log_acts, text="清空日志", command=self.clear_logs).pack(side="left", padx=6)
+        ttk.Button(log_acts, text="导出日志", command=self.export_logs).pack(side="left")
         self.log_text = scrolledtext.ScrolledText(
             logf, height=16, wrap="word", font=self.font_mono,
             background=COLOR_LOG_BG, foreground=COLOR_LOG_FG,
@@ -857,32 +894,193 @@ class AgentEyesApp:
         self._server_stop = None
         self._set_gateway_state("stopped", msg="网关已停止。")
 
-    def run_test(self, target: str):
-        self.set_status(f"正在测试 {target} ...")
-        # Run in a worker thread so the UI doesn't freeze.
-        def work():
-            from ..cli.commands import _test_vision, _test_main, _test_local_gateway
+    # ------------------------------------------------------------------
+    # Gateway status refresh (spec section 1): probe /v1/health + /v1/models.
+    # ------------------------------------------------------------------
+    def refresh_gateway_status(self):
+        """Probe the local gateway and sync the home-page status readout.
 
-            s = self._collect_settings()
-            results = []
-            if target in ("vision", "full"):
-                results.append(("vision", _test_vision(s)))
-            if target in ("main", "full"):
-                results.append(("main", _test_main(s)))
-            if target == "full":
-                results.append(("gateway", _test_local_gateway(s)))
-            self.root.after(0, lambda: self._show_test_result(target, results))
+        Runs the HTTP checks on a worker thread (so the UI never freezes), then
+        updates the health/model/error rows on the main thread. This does NOT
+        clobber the authoritative state machine while starting/stopping.
+        """
+        s = self._collect_settings()
+        host, port = s.local_host, s.local_port
+
+        def work():
+            import httpx
+
+            base = f"http://{host}:{port}"
+            health_ok = False
+            health_detail = ""
+            model_name = ""
+            err = ""
+            try:
+                with httpx.Client(timeout=2.0, trust_env=False) as c:
+                    r = c.get(f"{base}/v1/health")
+                    if r.status_code == 200:
+                        health_ok = True
+                        body = r.json()
+                        health_detail = body.get("status", "ok")
+                        model_name = body.get("model", "")
+                    else:
+                        err = f"健康检查返回 HTTP {r.status_code}"
+            except Exception as exc:  # noqa: BLE001
+                err = f"无法连接本地网关 ({type(exc).__name__})"
+            # Also fetch /v1/models to confirm the model list works.
+            if health_ok:
+                try:
+                    with httpx.Client(timeout=2.0, trust_env=False) as c:
+                        rm = c.get(f"{base}/v1/models")
+                        if rm.status_code == 200:
+                            data = rm.json().get("data", [])
+                            if data and not model_name:
+                                model_name = data[0].get("id", "")
+                except Exception:
+                    pass
+            self._after_main(0, lambda: self._apply_gateway_probe(health_ok, health_detail, model_name, err))
+
         threading.Thread(target=work, daemon=True).start()
 
-    def _show_test_result(self, target, results):
-        all_ok = all(r for _, r in results)
-        names = {"vision": "视觉模型", "main": "主模型", "gateway": "本地网关"}
-        detail = "  ".join(f"{names.get(k,k)}: {'✓' if v else '✗'}" for k, v in results)
-        self.set_status(f"测试完成: {detail}")
-        if all_ok:
-            messagebox.showinfo("测试结果", f"通过 ✓\n\n{detail}\n\n详情见控制台输出。")
+    def _apply_gateway_probe(self, health_ok, health_detail, model_name, err):
+        # Only update the readout rows here; don't fight the state machine while
+        # the user is actively starting/stopping.
+        if health_ok:
+            self.gw_health_var.set(f"健康检查: 正常 ({health_detail})")
+            self.gw_model_var.set(f"当前模型: {model_name or '未知'}")
+            self.gw_err_var.set("")
+            self.gw_err_label.grid_remove()
+            # If we thought it was stopped but it's actually up (e.g. started by
+            # CLI in another window), reflect reality without re-triggering start.
+            if self._gateway_state == "stopped":
+                self._set_gateway_state("running", self.settings.local_host, self.settings.local_port)
         else:
-            messagebox.showwarning("测试结果", f"存在失败 ✗\n\n{detail}\n\n详情见控制台输出与上方提示。")
+            self.gw_health_var.set("健康检查: 不可达")
+            self.gw_model_var.set("当前模型: —")
+            self.gw_err_var.set(f"最近错误: {err}" if err else "")
+            if err:
+                self.gw_err_label.grid()
+            else:
+                self.gw_err_label.grid_remove()
+            # If we thought it was running but it's gone, mark stopped.
+            if self._gateway_state == "running":
+                self._set_gateway_state("stopped", msg="网关已不在运行。")
+
+    def _start_auto_refresh(self):
+        """Poll gateway status every 4s (spec section 1.4). Gentle and best-effort."""
+        self.refresh_gateway_status()
+        self._auto_refresh_id = self.root.after(4000, self._start_auto_refresh)
+
+    def _stop_auto_refresh(self):
+        if getattr(self, "_auto_refresh_id", None):
+            try:
+                self.root.after_cancel(self._auto_refresh_id)
+            except Exception:
+                pass
+            self._auto_refresh_id = None
+
+    def run_test(self, target: str):
+        """Test a provider (vision / main) or the full link, off the UI thread.
+
+        Vision test pings the vision provider only (no main model). Main test
+        sends a minimal '请回复 ok' to the main provider only (no vision model).
+        Errors are shown as clean messages, never tracebacks.
+        """
+        self.set_status(f"正在测试 {target} ...")
+        s = self._collect_settings()
+
+        def work():
+            results = []  # list of (name, ok, detail)
+            if target in ("vision", "full"):
+                results.append(self._test_vision_provider(s))
+            if target in ("main", "full"):
+                results.append(self._test_main_provider(s))
+            if target == "full":
+                results.append(self._test_local_gateway(s))
+            self._after_main(0, lambda: self._show_test_result(target, results))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_main(self, ms, fn):
+        """Schedule fn on the Tk main thread; swallow the 'not in main loop'
+        error if the window is being torn down (worker threads may outlive it)."""
+        try:
+            self.root.after(ms, fn)
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def _test_vision_provider(self, s) -> tuple[str, bool, str]:
+        """Test vision provider only (spec 2.2). Uses current vision level."""
+        from ..providers.vision_provider import make_vision_provider
+        from ..providers.base import ProviderError
+        from ..core.vision_levels import get_binding
+
+        if not s.vision.is_configured():
+            return ("视觉模型", False, "视觉模型未配置完整 (需要 api_key + base_url + model)。")
+        binding = get_binding(s.vision_level)
+        prov = make_vision_provider(s.vision)
+        prov.timeout = min(s.vision_timeout, 15.0)
+        try:
+            res = prov.complete(
+                [{"role": "user", "content": "ping"}], max_tokens=8, temperature=0.0
+            )
+            return ("视觉模型", True, f"连接成功，返回 {res.completion_tokens} tokens (强度={binding.level}, detail={binding.provider_detail})。")
+        except ProviderError as exc:
+            return ("视觉模型", False, self._clean_test_error(exc))
+        except Exception as exc:  # noqa: BLE001
+            return ("视觉模型", False, self._clean_test_error(exc))
+
+    def _test_main_provider(self, s) -> tuple[str, bool, str]:
+        """Test main provider only (spec 3.3): minimal '请回复 ok' request."""
+        from ..providers.main_provider import make_main_provider
+        from ..providers.base import ProviderError
+
+        if not s.main.is_configured():
+            return ("主模型", False, "主模型未配置完整 (需要 api_key + base_url + model)。")
+        prov = make_main_provider(s.main)
+        prov.timeout = min(s.main_timeout, 20.0)
+        try:
+            res = prov.forward(
+                [{"role": "user", "content": "请回复 ok"}],
+                max_tokens=16, temperature=0.0,
+            )
+            snippet = (res.content or "").strip()[:40]
+            return ("主模型", True, f"连接成功，返回: {snippet!r}")
+        except ProviderError as exc:
+            return ("主模型", False, self._clean_test_error(exc))
+        except Exception as exc:  # noqa: BLE001
+            return ("主模型", False, self._clean_test_error(exc))
+
+    def _test_local_gateway(self, s) -> tuple[str, bool, str]:
+        """Test the local gateway endpoint is up (spec 1.2)."""
+        import httpx
+
+        url = f"http://{s.local_host}:{s.local_port}/v1/health"
+        try:
+            with httpx.Client(timeout=4.0, trust_env=False) as c:
+                r = c.get(url)
+            if r.status_code == 200:
+                return ("本地网关", True, f"在线，模型 {r.json().get('model','')}")
+            return ("本地网关", False, f"HTTP {r.status_code}")
+        except Exception as exc:  # noqa: BLE001
+            return ("本地网关", False, f"无法连接 ({type(exc).__name__})。是否已启动网关？")
+
+    @staticmethod
+    def _clean_test_error(exc) -> str:
+        """Turn an exception into a short, key-safe message (no traceback)."""
+        from ..utils.security import safe_error
+
+        return safe_error(f"连接失败: {exc}", exc) if not isinstance(exc, str) else exc
+
+    def _show_test_result(self, target, results):
+        all_ok = all(ok for _, ok, _ in results)
+        lines = [f"{name}: {'✓' if ok else '✗'}  {detail}" for name, ok, detail in results]
+        body = "\n".join(lines)
+        self.set_status(f"测试完成: {'通过 ✓' if all_ok else '存在失败 ✗'}")
+        if all_ok:
+            messagebox.showinfo("测试结果", f"通过 ✓\n\n{body}")
+        else:
+            messagebox.showwarning("测试结果", f"存在失败 ✗\n\n{body}")
 
     def refresh_cost(self):
         s = self._collect_settings()
@@ -892,10 +1090,75 @@ class AgentEyesApp:
             ctx = build_context(s)
             today = ctx.cost.today_cost()
             cum = ctx.cost.cumulative_cost()
-            self.cost_var.set(f"今日: {today:.6f} | 累计: {cum:.6f} CNY")
+            extra = ""
+            if ctx.cost.near_soft_budget():
+                extra = "  ⚠ 接近软预算"
+            if ctx.cost.hard_budget_exceeded():
+                extra = "  ⛔ 已超硬预算，高精度视觉调用被阻止"
+            self.cost_var.set(f"今日: {today:.6f} | 累计: {cum:.6f} CNY{extra}")
             self._refresh_log_view(ctx)
         except Exception as exc:
             self.cost_var.set(f"成本读取失败: {type(exc).__name__}")
+
+    def refresh_logs(self):
+        """Refresh only the log view (spec section 5.1), without re-reading cost."""
+        s = self._collect_settings()
+        try:
+            from ..core.router import build_context
+
+            ctx = build_context(s)
+            self._refresh_log_view(ctx)
+            self.set_status("日志已刷新。")
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"日志刷新失败: {type(exc).__name__}")
+
+    def reset_cost(self):
+        """Reset the in-process cost ledger to zero (spec section 5.5)."""
+        if not messagebox.askyesno("确认", "确认重置成本统计（累计归零）？日志文件不会被删除。"):
+            return
+        try:
+            from ..core.router import build_context
+
+            ctx = build_context(self._collect_settings())
+            ctx.cost.reset()
+            self.set_status("成本统计已重置。")
+            self.refresh_cost()
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"重置失败: {type(exc).__name__}")
+
+    def export_logs(self):
+        """Export the JSONL usage log to a user-chosen file (spec section 5.3).
+
+        The exported content is the same safe metadata the logger already
+        stores; no full prompts / images / API keys are included.
+        """
+        from tkinter import filedialog
+
+        from ..logs.usage_logger import UsageLogger
+
+        logger = UsageLogger(self._collect_settings())
+        entries = logger.read_recent(limit=10000)
+        if not entries:
+            messagebox.showinfo("导出日志", "暂无日志可导出。")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出日志",
+            defaultextension=".jsonl",
+            initialfile="agent-eyes-usage.jsonl",
+            filetypes=[("JSONL", "*.jsonl"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            import json
+
+            with open(path, "w", encoding="utf-8") as fh:
+                for e in entries:
+                    fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+            self.set_status(f"已导出 {len(entries)} 条日志到: {path}")
+            messagebox.showinfo("导出成功", f"已导出 {len(entries)} 条日志到:\n{path}")
+        except OSError as exc:
+            messagebox.showerror("导出失败", f"写入文件失败: {exc}")
 
     def _refresh_log_view(self, ctx):
         entries = ctx.logger.read_recent(limit=80)
@@ -927,6 +1190,42 @@ class AgentEyesApp:
         self.set_status("日志已清空。")
         self.refresh_cost()
 
+    def clear_cache(self):
+        """Clear the in-process vision result cache (spec section 4.4)."""
+        if not messagebox.askyesno("确认", "确认清空视觉结果缓存？下次相同图片会重新调用视觉模型。"):
+            return
+        try:
+            from ..core.router import build_context
+
+            ctx = build_context(self._collect_settings())
+            ctx.router.pipeline.cache.clear()
+            self.set_status("视觉结果缓存已清空。")
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"清空缓存失败: {type(exc).__name__}")
+
+    def open_config_dir(self):
+        """Open %USERPROFILE%\\.agent-eyes\\ in the file explorer (spec 4.4)."""
+        import os
+        import subprocess
+
+        from ..config.storage import default_config_dir
+
+        d = default_config_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        path = str(d)
+        try:
+            if os.name == "nt":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", path])
+            self.set_status(f"已打开配置目录: {path}")
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"无法打开目录: {type(exc).__name__}")
+            messagebox.showinfo("配置目录", f"配置目录路径:\n{path}")
+
     def copy(self, text: str):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
@@ -954,6 +1253,7 @@ class AgentEyesApp:
         background thread into a self-contained child process yet), but we tell
         the user this explicitly.
         """
+        self._stop_auto_refresh()
         if self._gateway_state in ("running", "starting", "stopping"):
             choice = messagebox.askyesnocancel(
                 "网关仍在运行",
