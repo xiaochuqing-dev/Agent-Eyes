@@ -59,8 +59,9 @@ class AgentEyesApp:
 
         self.settings: Settings = get_settings(reload=True)
         self._server_thread: threading.Thread | None = None
-        self._server_running = False
+        self._server = None  # uvicorn.Server instance once started
         self._server_stop: Callable[[], None] | None = None
+        self._gateway_state = "stopped"  # stopped|starting|running|stopping|failed
 
         self._build_style()
         self._build_notebook()
@@ -507,52 +508,168 @@ class AgentEyesApp:
         self._refresh_summary()
         self.set_status("配置已保存。")
 
+    # ------------------------------------------------------------------
+    # Gateway state machine (spec section 4.3): stopped|starting|running|stopping|failed
+    # ------------------------------------------------------------------
+    def _set_gateway_state(self, state: str, host: str | None = None, port: int | None = None, msg: str = ""):
+        self._gateway_state = state
+        labels = {
+            "stopped": "未启动",
+            "starting": "启动中…",
+            "running": f"运行中 (http://{host or '127.0.0.1'}:{port or 8866}/v1)",
+            "stopping": "停止中…",
+            "failed": "启动失败",
+        }
+        self.gw_status_var.set(labels.get(state, state))
+        if state in ("starting", "running", "stopping"):
+            self.start_btn.config(state=tk.DISABLED)
+            self.stop_btn.config(state=tk.NORMAL if state == "running" else tk.DISABLED)
+        elif state == "stopped":
+            self.start_btn.config(state=tk.NORMAL)
+            self.stop_btn.config(state=tk.DISABLED)
+        elif state == "failed":
+            self.start_btn.config(state=tk.NORMAL)
+            self.stop_btn.config(state=tk.DISABLED)
+        if msg:
+            self.set_status(msg)
+
+    @staticmethod
+    def _port_in_use(host: str, port: int) -> bool:
+        """Cheap pre-check: is something already listening on host:port?"""
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            return s.connect_ex((host, port)) == 0
+
+    @staticmethod
+    def _health_check(host: str, port: int, timeout: float = 2.0) -> tuple[bool, str]:
+        """Hit GET /v1/health. Returns (ok, detail)."""
+        import httpx
+
+        url = f"http://{host}:{port}/v1/health"
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False) as c:
+                r = c.get(url)
+            if r.status_code == 200:
+                return True, r.json().get("model", "")
+            return False, f"HTTP {r.status_code}"
+        except Exception as exc:  # noqa: BLE001
+            return False, f"{type(exc).__name__}"
+
     def on_start(self):
-        if self._server_running:
-            return
+        if self._gateway_state in ("starting", "running", "stopping"):
+            return  # spec 4.6: do not double-start
         # Persist current form values before starting so the gateway uses them.
         self.on_save()
         s = self._collect_settings()
         host = s.local_host
         port = s.local_port
 
+        # spec 4.5: clear hint if the port is already in use (don't crash).
+        if self._port_in_use(host, port):
+            # It might be our own previously-started server that lost state, or a
+            # foreign process. Either way, refuse and tell the user clearly.
+            self._set_gateway_state(
+                "failed",
+                host,
+                port,
+                msg=(
+                    f"端口 {port} 已被占用。可能原因：另一个 Agent Eyes 网关已在运行，"
+                    f"或其它程序占用了该端口。请在 GUI 改端口，或先停止占用 {port} 的程序。"
+                ),
+            )
+            messagebox.showwarning(
+                "端口被占用",
+                f"端口 {port} 已被占用，无法启动网关。\n\n"
+                "解决方法：\n"
+                "1. 确认没有另一个 Agent Eyes 网关在运行。\n"
+                "2. 在 GUI 中更换端口后保存再启动。\n"
+                "3. 关闭占用该端口的其它程序。",
+            )
+            return
+
         import uvicorn
         from ..gateway.openai_gateway import create_app, reset_context
 
-        reset_context()
-        app = create_app()
-        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
-        server = uvicorn.Server(config)
+        self._set_gateway_state("starting", host, port, msg="正在启动网关…")
+        try:
+            reset_context()
+            app = create_app()
+            config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+            server = uvicorn.Server(config)
+            # Prevent uvicorn from swallowing our window-close / Ctrl-C handling.
+            server.config.load()
+            self._server = server
+            self._server_stop = server.shutdown
+        except Exception as exc:  # noqa: BLE001
+            self._set_gateway_state("failed", host, port, msg=f"启动失败: {type(exc).__name__}: {exc}")
+            return
 
         def _serve():
             try:
                 server.run()
             except Exception:
+                # Server thread errors are surfaced via the health check below.
                 pass
 
-        self._server_stop = server.shutdown
         self._server_thread = threading.Thread(target=_serve, daemon=True)
         self._server_thread.start()
-        self._server_running = True
-        self.gw_status_var.set(f"运行中 (http://{host}:{port}/v1)")
-        self.start_btn.config(state=tk.DISABLED)
-        self.stop_btn.config(state=tk.NORMAL)
-        self.set_status("网关已启动。")
+
+        # spec 4.7 / 5.3: verify via health check that it actually came up.
+        self.root.after(600, lambda: self._verify_started(host, port))
+
+    def _verify_started(self, host: str, port: int):
+        if self._gateway_state != "starting":
+            return  # user already stopped / closed
+        # Poll a few times since the server may need a moment to bind.
+        def poll(attempt: int):
+            if self._gateway_state != "starting":
+                return
+            ok, detail = self._health_check(host, port, timeout=1.5)
+            if ok:
+                self._set_gateway_state("running", host, port, msg=f"网关已启动。模型: {detail}")
+                return
+            if attempt < 6:
+                self.root.after(500, lambda: poll(attempt + 1))
+            else:
+                self._set_gateway_state(
+                    "failed", host, port, msg=f"网关启动后健康检查失败 ({detail})。"
+                )
+
+        poll(0)
 
     def on_stop(self):
-        if not self._server_running:
+        if self._gateway_state not in ("running", "starting", "failed"):
             return
-        if self._server_stop:
+        host = self.settings.local_host
+        port = self.settings.local_port
+        self._set_gateway_state("stopping", host, port, msg="正在停止网关…")
+
+        # Signal the uvicorn server (running in its own thread) to exit. These
+        # are plain attribute writes; uvicorn's main loop checks should_exit.
+        # We avoid calling the async server.shutdown() coroutine directly and
+        # we avoid touching tk from a worker thread.
+        if self._server is not None:
             try:
-                # schedule shutdown in the server's loop
-                self._server_stop()
+                self._server.should_exit = True
+                self._server.force_exit = True
             except Exception:
                 pass
-        self._server_running = False
-        self.gw_status_var.set("未运行")
-        self.start_btn.config(state=tk.NORMAL)
-        self.stop_btn.config(state=tk.DISABLED)
-        self.set_status("网关已停止。")
+
+        # spec 5.4: confirm the health endpoint is no longer reachable.
+        # on_stop runs on the main thread (button callback), so root.after is safe.
+        self.root.after(400, lambda: self._verify_stopped(host, port))
+
+    def _verify_stopped(self, host: str, port: int):
+        ok, _ = self._health_check(host, port, timeout=1.0)
+        if ok and self._gateway_state == "stopping":
+            # Still up; retry a couple more times (graceful shutdown can take a beat).
+            self.root.after(400, lambda: self._verify_stopped(host, port))
+            return
+        self._server = None
+        self._server_stop = None
+        self._set_gateway_state("stopped", msg="网关已停止。")
 
     def run_test(self, target: str):
         self.set_status(f"正在测试 {target} ...")
@@ -644,8 +761,33 @@ class AgentEyesApp:
         self.status_var.set(msg)
 
     def on_close(self):
-        if self._server_running:
-            self.on_stop()
+        """Window close handler (spec 4.7 / 4.8).
+
+        If the gateway is running, ask the user what to do. V1.0's safe default
+        is to stop the gateway that the GUI started (we can't easily detach a
+        background thread into a self-contained child process yet), but we tell
+        the user this explicitly.
+        """
+        if self._gateway_state in ("running", "starting", "stopping"):
+            choice = messagebox.askyesnocancel(
+                "网关仍在运行",
+                "Agent Eyes 本地网关仍在运行。\n\n"
+                "V1.0 说明：关闭 GUI 会停止由 GUI 启动的网关。\n\n"
+                "是 = 停止网关并退出\n"
+                "否 = 保持网关运行并退出（不推荐，可能残留进程）\n"
+                "取消 = 不退出",
+            )
+            if choice is None:
+                return  # cancel
+            if choice is True:
+                # stop then exit
+                self.on_stop()
+                # give the server a brief moment to shut down before destroy
+                self.root.after(500, self.root.destroy)
+                return
+            # choice is False: keep running, just close window
+            self.root.destroy()
+            return
         self.root.destroy()
 
 

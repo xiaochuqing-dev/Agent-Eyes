@@ -90,34 +90,56 @@ python -m pip install -e .
 
 ## 6. 快速开始
 
+Agent Eyes 提供**三层入口**，普通用户只需第一层。
+
+### 第一层：普通用户推荐（双击 exe）
+
+1. 双击 `dist\AgentEyes.exe`（或从发布包取出该 exe 双击）。
+2. 在 GUI 中配置视觉模型 / 主模型的 API Key。
+3. 在 GUI 中点"启动本地网关"。
+4. 把下面这组信息填入 ZCode / cc-switch / Cherry Studio / OpenWebUI 等支持 OpenAI-compatible 的客户端：
+
+   ```
+   Base URL: http://127.0.0.1:8866/v1
+   API Key:  agent-eyes-local
+   Model:    agent-eyes-main-vision
+   ```
+
+5. 在 GUI 中点"停止网关"即可关闭。
+
+> `AgentEyes.exe` **不包含任何用户 API Key**；配置 / 日志 / 缓存写入用户目录 `%USERPROFILE%\.agent-eyes`，与 exe 所在位置无关。用户仍需在 GUI 中填写自己的 MiniMax / DeepSeek / GLM Key。
+
+### 第二层：源码运行
+
+已安装 Python 3.11+ 与依赖时：
+
 ```bash
-# A. 启动 GUI 配置中心（推荐首次使用）
-agent-eyes gui
-#   等价于： python -m agent_eyes gui   或   python -m agent_eyes.gui.app
-
-# B. 用 CLI 启动网关（已配置好时）
-agent-eyes serve
-#   等价于： python -m agent_eyes serve
-
-# C. 一键自检
-agent-eyes test --target full
+agent-eyes gui                  # 启动 GUI 配置中心
+agent-eyes serve                # 启动本地网关
+agent-eyes test --target full   # 一键自检
+python -m agent_eyes.gui.app    # 等价于 gui
 ```
 
-**Windows 用户**：可直接双击 `scripts/` 下的启动脚本，无需命令行：
+### 第三层：开发调试
 
-| 双击脚本 | 作用 |
+| 入口 | 作用 |
 |---|---|
-| `scripts/start-gui.bat` | 启动 GUI 配置中心 |
-| `scripts/start-gateway.bat` | 启动本地网关（关闭窗口即停止） |
+| `scripts/start-gui.bat` | 源码方式启动 GUI（调试用） |
+| `scripts/start-gateway.bat` | 源码方式启动网关（调试用） |
+| `scripts/build-exe.bat` | 一键打包 `dist\AgentEyes.exe`（开发者构建工具） |
 
-脚本会自动定位到项目目录并调用 Python，无需手动 `cd`。
+> ⚠ bat 脚本只是**源码运行 / 开发调试**的便利入口，**不是普通用户的主要使用方式**。普通用户使用 `AgentEyes.exe` 即可。
 
-在 GUI 中：
+### GUI 内的操作流程
+
 1. 配置**视觉模型**（Provider / API Key / Base URL / Model / 视觉识别强度 / 网络）。
 2. 配置**主模型**（Provider / API Key / Base URL / Model / 网络）。
 3. 点"测试视觉模型""测试主模型"。
-4. 点"启动本地网关"。
+4. 点"启动本地网关"——GUI 会自动通过 `/v1/health` 校验是否启动成功。
 5. 把接入信息复制到你的客户端。
+6. 用完点"停止网关"。
+
+GUI 网关状态：未启动 / 启动中 / 运行中 / 停止中 / 启动失败。端口被占用时会给出清晰提示而非崩溃。关闭 GUI 时若网关仍在运行，会询问"停止并退出 / 保持运行并退出 / 取消"。
 
 ## 7. GUI 使用说明
 
@@ -144,6 +166,28 @@ agent-eyes extract <image> [<image> ...]               # 单独对图片生成�
 ```
 
 CLI 与 GUI 调用**同一套 Core 逻辑**。`extract` 支持 `--vision-level low/standard/high` 或 `compact/balanced/rich`，但不允许 `detail=high + prompt=compact` 这种错配组合。
+
+## 8.1 Windows GUI exe 打包
+
+普通用户使用 `dist\AgentEyes.exe`（双击即开 GUI）。开发者可用以下方式自行打包：
+
+```bash
+# 方式一：双击脚本
+scripts\build-exe.bat
+
+# 方式二：命令行
+python -m pip install pyinstaller
+python -m PyInstaller AgentEyes.spec --noconfirm
+```
+
+产物：`dist\AgentEyes.exe`（约 25 MB，windowed 模式，**无命令行黑窗口**）。
+
+打包说明：
+- 使用 `AgentEyes.spec`（PyInstaller），`console=False`，双击直接打开 GUI。
+- exe **不包含**任何用户 API Key、`config.toml`、`logs/`、`cache/`。
+- 运行时配置 / 日志 / 缓存写入用户目录 `%USERPROFILE%\.agent-eyes`，与 exe 所在位置无关——可把 exe 拷到任意目录双击运行。
+- `build/` 与 `dist/` 已被 `.gitignore` 排除，不进入 Git。
+- `AgentEyes.spec` 不含敏感信息与本机绝对路径，已提交以便复现打包。
 
 ## 9. cc-switch 接入说明
 
@@ -254,8 +298,10 @@ agent-eyes cost
 ```
 agent-eyes/
   README.md  LICENSE  .gitignore  pyproject.toml  requirements.txt
+  AgentEyes.spec            # PyInstaller 打包配置 (可复现打包, 无敏感信息)
+  config.example.toml       # 配置模板 (所有 api_key 为空)
   src/agent_eyes/
-    __init__.py  main.py  __main__.py
+    __init__.py  main.py  __main__.py  main_gui.py   # main_gui = exe 入口
     core/        router  vision_pipeline  prompt_presets  vision_levels  cost  privacy  overreach  cache
     gateway/     openai_gateway  stream  models  errors
     providers/   base  vision_provider  main_provider
@@ -264,8 +310,10 @@ agent-eyes/
     cli/         commands
     logs/        usage_logger
     utils/       image  proxy  security
+  scripts/  start-gui.bat  start-gateway.bat  build-exe.bat   # 调试/打包脚本
   examples/  cc-switch.md  zcode.md  openwebui.md
   docs/       privacy.md  troubleshooting.md
+  dist/       AgentEyes.exe   # 打包产物 (gitignored, 不进入 Git)
 ```
 
 设计原则：Core 逻辑独立；Gateway / CLI / GUI 都只调用 Core，不写各自的业务逻辑；三份视觉 prompt 固化内置；视觉强度统一管理底层绑定。
