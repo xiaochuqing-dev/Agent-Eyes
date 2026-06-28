@@ -149,8 +149,38 @@ def create_app() -> FastAPI:
 app = create_app()
 
 
+def frozen_safe_log_config() -> dict:
+    """A uvicorn log_config that works inside a PyInstaller-frozen exe.
+
+    uvicorn's default LOGGING_CONFIG declares its formatters with the dictConfig
+    ``()`` callable form (e.g. ``uvicorn.logging.DefaultFormatter``). Under
+    PyInstaller, ``logging.config.dictConfig`` can fail to instantiate those
+    callables and raise ``ValueError: Unable to configure formatter 'default'``,
+    which prevents the gateway from starting. We rebuild the same config using
+    the standard ``class`` form + a plain ``logging.Formatter`` so it resolves
+    without touching uvicorn's formatter classes.
+    """
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {"class": "logging.Formatter", "format": "%(levelname)s: %(message)s"},
+            "access": {"class": "logging.Formatter", "format": "%(levelname)s: %(client_addr)s - \"%(request_line)s\" %(status_code)s"},
+        },
+        "handlers": {
+            "default": {"class": "logging.StreamHandler", "formatter": "default", "stream": "ext://sys.stderr"},
+            "access": {"class": "logging.StreamHandler", "formatter": "access", "stream": "ext://sys.stdout"},
+        },
+        "loggers": {
+            "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
+            "uvicorn.access": {"handlers": ["access"], "level": "INFO", "propagate": False},
+            "uvicorn.error": {"level": "INFO"},
+        },
+    }
+
+
 def run(host: str = "127.0.0.1", port: int = 8866) -> None:
     """Run the gateway with uvicorn (used by CLI `serve` and GUI start)."""
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info", log_config=frozen_safe_log_config())

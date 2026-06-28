@@ -761,13 +761,19 @@ class AgentEyesApp:
             return
 
         import uvicorn
-        from ..gateway.openai_gateway import create_app, reset_context
+        from ..gateway.openai_gateway import create_app, reset_context, frozen_safe_log_config
 
         self._set_gateway_state("starting", host, port, msg="正在启动网关…")
         try:
             reset_context()
             app = create_app()
-            config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+            # Use a frozen-safe log_config: uvicorn's default uses dictConfig
+            # callable formatters ('()': 'uvicorn.logging.DefaultFormatter')
+            # which raise ValueError under PyInstaller and block the gateway.
+            config = uvicorn.Config(
+                app, host=host, port=port, log_level="warning",
+                log_config=frozen_safe_log_config(),
+            )
             server = uvicorn.Server(config)
             # Prevent uvicorn from swallowing our window-close / Ctrl-C handling.
             server.config.load()
@@ -777,12 +783,15 @@ class AgentEyesApp:
             self._set_gateway_state("failed", host, port, msg=f"启动失败: {type(exc).__name__}: {exc}")
             return
 
+        self._serve_error = None  # last error from the uvicorn thread, if any
+
         def _serve():
             try:
                 server.run()
-            except Exception:
-                # Server thread errors are surfaced via the health check below.
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # Capture so _verify_started can show the real cause instead of
+                # a generic "health check failed".
+                self._serve_error = f"{type(exc).__name__}: {exc}"
 
         self._server_thread = threading.Thread(target=_serve, daemon=True)
         self._server_thread.start()
@@ -800,6 +809,12 @@ class AgentEyesApp:
             ok, detail = self._health_check(host, port, timeout=1.5)
             if ok:
                 self._set_gateway_state("running", host, port, msg=f"网关已启动。模型: {detail}")
+                return
+            # If the uvicorn thread already crashed, surface its real error.
+            if self._serve_error:
+                self._set_gateway_state(
+                    "failed", host, port, msg=f"网关启动失败: {self._serve_error}"
+                )
                 return
             if attempt < 6:
                 self.root.after(500, lambda: poll(attempt + 1))
