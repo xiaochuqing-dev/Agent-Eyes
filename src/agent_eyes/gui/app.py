@@ -47,6 +47,22 @@ from ..utils.proxy import describe_net_mode
 
 GATEWAY_PORT = 8866
 
+# --- Color palette (a calm, modern light theme; replaces the washed-out gray) ---
+# Centralized so every widget background matches instead of default ttk gray.
+COLOR_BG = "#f5f6f8"          # window / frame background
+COLOR_CARD = "#ffffff"        # cards / labelframes
+COLOR_CARD_BORDER = "#dfe3e8"
+COLOR_PRIMARY = "#2563eb"      # buttons / accents
+COLOR_PRIMARY_HOVER = "#1d4ed8"
+COLOR_TEXT = "#1f2430"
+COLOR_MUTED = "#6b7280"
+COLOR_OK = "#16a34a"
+COLOR_WARN = "#d97706"
+COLOR_ERR = "#dc2626"
+COLOR_ENTRY_BG = "#ffffff"
+COLOR_LOG_BG = "#1e1f24"       # dark log panel for contrast
+COLOR_LOG_FG = "#e6e6e6"
+
 
 class AgentEyesApp:
     """The root GUI controller."""
@@ -54,8 +70,6 @@ class AgentEyesApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Agent Eyes — 本地视觉网关配置中心")
-        self.root.geometry("780x720")
-        self.root.minsize(720, 680)
 
         self.settings: Settings = get_settings(reload=True)
         self._server_thread: threading.Thread | None = None
@@ -63,22 +77,105 @@ class AgentEyesApp:
         self._server_stop: Callable[[], None] | None = None
         self._gateway_state = "stopped"  # stopped|starting|running|stopping|failed
 
-        self._build_style()
+        self._build_style()  # sets self._font_scale
+
+        # Size the window by the real DPI so it isn't tiny on HiDPI nor
+        # bitmap-stretched-blurry. Center it on screen.
+        sc = self._font_scale
+        w, h = int(820 * sc), int(760 * sc)
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 3)
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        root.minsize(int(740 * sc), int(700 * sc))
+
         self._build_notebook()
         self._build_status_bar()
         self._refresh_from_settings()
 
     # ------------------------------------------------------------------
     def _build_style(self):
+        import sys
+
+        # DPI-aware font sizing: scale a base size by the real DPI factor so text
+        # is crisp rather than tiny-on-HiDpi or bitmap-stretched-blurry.
+        scale = _system_dpi_scale(self.root)
+        base = max(9, int(round(9 * scale)))
+        self._font_scale = scale
+
+        def f(size_delta=0, bold=False):
+            sz = base + size_delta
+            # Use Microsoft YaHei UI on Windows for clean Chinese glyphs.
+            family = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
+            return (family, sz, "bold" if bold else "normal")
+
+        self.font_body = f()
+        self.font_title = f(4, bold=True)
+        self.font_h2 = f(2, bold=True)
+        self.font_mono = ("Consolas", base)
+
+        self.root.option_add("*Font", self.font_body)
+        self.root.configure(background=COLOR_BG)
+
         style = ttk.Style(self.root)
+        # 'clam' is the most customizable ttk theme; we recolor it fully.
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Accent.TButton", font=("", 10, "bold"))
-        style.configure("Title.TLabel", font=("", 13, "bold"))
-        style.configure("H2.TLabel", font=("", 11, "bold"))
-        style.configure("Muted.TLabel", foreground="#666")
+
+        # --- global element colors ---
+        style.configure(".", background=COLOR_BG, foreground=COLOR_TEXT, font=self.font_body)
+        style.configure("TFrame", background=COLOR_BG)
+        style.configure("TLabel", background=COLOR_BG, foreground=COLOR_TEXT)
+        style.configure("Muted.TLabel", background=COLOR_BG, foreground=COLOR_MUTED)
+        style.configure("Title.TLabel", background=COLOR_BG, foreground=COLOR_TEXT, font=self.font_title)
+        style.configure("H2.TLabel", background=COLOR_BG, foreground=COLOR_TEXT, font=self.font_h2)
+        style.configure("Status.TLabel", background=COLOR_BG, foreground=COLOR_MUTED)
+
+        # --- cards (LabelFrames become white panels with a soft border) ---
+        style.configure(
+            "TLabelframe",
+            background=COLOR_CARD,
+            bordercolor=COLOR_CARD_BORDER,
+            relief="solid",
+            borderwidth=1,
+        )
+        style.configure("TLabelframe.Label", background=COLOR_CARD, foreground=COLOR_TEXT, font=self.font_h2)
+
+        # --- entries / combos: white field, subtle border ---
+        style.configure("TEntry", fieldbackground=COLOR_ENTRY_BG, foreground=COLOR_TEXT, bordercolor=COLOR_CARD_BORDER, lightcolor=COLOR_CARD_BORDER, darkcolor=COLOR_CARD_BORDER)
+        style.map("TEntry", bordercolor=[("focus", COLOR_PRIMARY)])
+        style.configure("TCombobox", fieldbackground=COLOR_ENTRY_BG, background=COLOR_CARD, foreground=COLOR_TEXT, bordercolor=COLOR_CARD_BORDER, arrowcolor=COLOR_PRIMARY)
+        style.map("TCombobox", fieldbackground=[("readonly", COLOR_ENTRY_BG)], bordercolor=[("focus", COLOR_PRIMARY)])
+
+        # --- buttons: solid primary, with hover; default neutral ---
+        style.configure("TButton", background=COLOR_CARD, foreground=COLOR_TEXT, bordercolor=COLOR_CARD_BORDER, focusthickness=0, padding=(10, 5))
+        style.map("TButton", background=[("active", "#eef2f7"), ("disabled", "#e9ebef")], foreground=[("disabled", "#9aa1ab")])
+        style.configure("Accent.TButton", background=COLOR_PRIMARY, foreground="#ffffff", bordercolor=COLOR_PRIMARY, font=(self.font_body[0], self.font_body[1], "bold"), padding=(12, 6))
+        style.map("Accent.TButton", background=[("active", COLOR_PRIMARY_HOVER), ("disabled", "#9bb8f0")], foreground=[("disabled", "#eef2ff")])
+        style.configure("Danger.TButton", background=COLOR_ERR, foreground="#ffffff", bordercolor=COLOR_ERR, padding=(10, 5))
+        style.map("Danger.TButton", background=[("active", "#b91c1c")])
+
+        # --- notebook tabs: clean underline-style active tab ---
+        style.configure("TNotebook", background=COLOR_BG, borderwidth=0, tabmargins=(8, 6, 8, 0))
+        style.configure("TNotebook.Tab", background=COLOR_BG, foreground=COLOR_MUTED, padding=(14, 8), font=self.font_body)
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", COLOR_CARD), ("active", "#eef2f7")],
+            foreground=[("selected", COLOR_PRIMARY), ("active", COLOR_TEXT)],
+        )
+
+        # --- checkbuttons / radiobuttons: match background ---
+        style.configure("TCheckbutton", background=COLOR_BG, foreground=COLOR_TEXT)
+        style.map("TCheckbutton", background=[("active", COLOR_BG)])
+        style.configure("TRadiobutton", background=COLOR_BG, foreground=COLOR_TEXT)
+        style.map("TRadiobutton", background=[("active", COLOR_BG)])
+
+        # --- scrollbars: thin, neutral ---
+        style.configure("Vertical.TScrollbar", background=COLOR_BG, troughcolor=COLOR_BG, bordercolor=COLOR_BG, arrowcolor=COLOR_MUTED)
+        style.configure("Horizontal.TScrollbar", background=COLOR_BG, troughcolor=COLOR_BG, bordercolor=COLOR_BG, arrowcolor=COLOR_MUTED)
 
     def _build_notebook(self):
         self.nb = ttk.Notebook(self.root)
@@ -114,7 +211,7 @@ class AgentEyesApp:
             f,
             text="本地 AI 视觉网关。它运行在你自己的电脑上，对外模拟一个 OpenAI-compatible 模型。",
             style="Muted.TLabel",
-            wraplength=680,
+            wraplength=int(680 * self._font_scale),
         ).pack(anchor="w", pady=(0, 12))
 
         # Gateway control
@@ -122,12 +219,11 @@ class AgentEyesApp:
         ctrl.pack(fill="x", pady=4)
         self.gw_status_var = tk.StringVar(value="未运行")
         ttk.Label(ctrl, text="状态:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
-        ttk.Label(ctrl, textvariable=self.gw_status_var, foreground="#0a7").grid(
-            row=0, column=1, sticky="w", padx=4
-        )
+        self.gw_status_label = ttk.Label(ctrl, textvariable=self.gw_status_var, foreground=COLOR_MUTED)
+        self.gw_status_label.grid(row=0, column=1, sticky="w", padx=4)
         self.start_btn = ttk.Button(ctrl, text="启动本地网关", command=self.on_start, style="Accent.TButton")
         self.start_btn.grid(row=0, column=2, padx=8)
-        self.stop_btn = ttk.Button(ctrl, text="停止", command=self.on_stop, state=tk.DISABLED)
+        self.stop_btn = ttk.Button(ctrl, text="停止网关", command=self.on_stop, state=tk.DISABLED, style="Danger.TButton")
         self.stop_btn.grid(row=0, column=3)
 
         # Access info
@@ -147,7 +243,13 @@ class AgentEyesApp:
         # Current summary
         summ = ttk.LabelFrame(f, text="当前配置概览", padding=10)
         summ.pack(fill="both", expand=True, pady=8)
-        self.summary_text = tk.Text(summ, height=10, wrap="word", relief="flat", background="#fafafa")
+        self.summary_text = tk.Text(
+            summ, height=10, wrap="word", relief="flat",
+            background=COLOR_CARD, foreground=COLOR_TEXT,
+            borderwidth=0, highlightthickness=1,
+            highlightbackground=COLOR_CARD_BORDER, highlightcolor=COLOR_CARD_BORDER,
+            font=self.font_body, padx=8, pady=6,
+        )
         self.summary_text.pack(fill="both", expand=True)
         self.summary_text.configure(state=tk.DISABLED)
 
@@ -209,9 +311,9 @@ class AgentEyesApp:
         for val, name, desc in levels:
             rb = ttk.Radiobutton(lf, text=name, value=val, variable=self.vision_level, command=self.on_level_change)
             rb.pack(anchor="w")
-            ttk.Label(lf, text=desc, style="Muted.TLabel", wraplength=640).pack(anchor="w", padx=24)
+            ttk.Label(lf, text=desc, style="Muted.TLabel", wraplength=int(640 * self._font_scale)).pack(anchor="w", padx=24)
         self.level_detail_var = tk.StringVar()
-        ttk.Label(lf, textvariable=self.level_detail_var, foreground="#135", wraplength=640).pack(
+        ttk.Label(lf, textvariable=self.level_detail_var, foreground="#135", wraplength=int(640 * self._font_scale)).pack(
             anchor="w", pady=(8, 0)
         )
 
@@ -271,7 +373,7 @@ class AgentEyesApp:
             f,
             text=PrivacyGate_default_summary(),
             style="Muted.TLabel",
-            wraplength=640,
+            wraplength=int(640 * self._font_scale),
         ).pack(anchor="w", pady=(0, 10))
 
         bf = ttk.LabelFrame(f, text="进度提示 / 日志模式", padding=10)
@@ -284,7 +386,7 @@ class AgentEyesApp:
             bf,
             text="safe=仅元数据 | debug=+视觉上下文 | full=+完整请求响应 (含敏感信息, 慎用)",
             style="Muted.TLabel",
-            wraplength=640,
+            wraplength=int(640 * self._font_scale),
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         pf = ttk.LabelFrame(f, text="隐私 (默认全关，最安全)", padding=10)
@@ -328,7 +430,13 @@ class AgentEyesApp:
 
         logf = ttk.LabelFrame(f, text="最近调用日志", padding=10)
         logf.pack(fill="both", expand=True, pady=4)
-        self.log_text = scrolledtext.ScrolledText(logf, height=16, wrap="word", font=("Consolas", 9))
+        self.log_text = scrolledtext.ScrolledText(
+            logf, height=16, wrap="word", font=self.font_mono,
+            background=COLOR_LOG_BG, foreground=COLOR_LOG_FG,
+            borderwidth=0, highlightthickness=1,
+            highlightbackground=COLOR_CARD_BORDER, highlightcolor=COLOR_CARD_BORDER,
+            insertbackground=COLOR_LOG_FG, padx=8, pady=6,
+        )
         self.log_text.pack(fill="both", expand=True)
         self.log_text.configure(state=tk.DISABLED)
 
@@ -521,6 +629,18 @@ class AgentEyesApp:
             "failed": "启动失败",
         }
         self.gw_status_var.set(labels.get(state, state))
+        # Color the status text by state for instant readability.
+        status_color = {
+            "running": COLOR_OK,
+            "failed": COLOR_ERR,
+            "starting": COLOR_PRIMARY,
+            "stopping": COLOR_WARN,
+            "stopped": COLOR_MUTED,
+        }.get(state, COLOR_MUTED)
+        try:
+            self.gw_status_label.configure(foreground=status_color)
+        except Exception:
+            pass
         if state in ("starting", "running", "stopping"):
             self.start_btn.config(state=tk.DISABLED)
             self.stop_btn.config(state=tk.NORMAL if state == "running" else tk.DISABLED)
@@ -797,11 +917,68 @@ def PrivacyGate_default_summary() -> str:
     return PrivacyGate.default_summary()
 
 
+def _enable_dpi_awareness() -> None:
+    """Tell Windows this process is per-monitor DPI aware.
+
+    Without this, Windows bitmap-stretches Tk windows on high-DPI displays,
+    which is exactly the "blurry" look users see. Must be called BEFORE any
+    Tk() is created. Best-effort: no-op on non-Windows or if the API is absent.
+    """
+    import sys
+
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        # Prefer per-monitor v2 (Win10 1703+), then per-monitor v1, then system.
+        for setter in (
+            ("shcore", "SetProcessDpiAwareness", 2),  # PROCESS_PER_MONITOR_DPI_AWARE
+            ("shcore", "SetProcessDpiAwareness", 1),  # PROCESS_SYSTEM_DPI_AWARE
+        ):
+            try:
+                dll = ctypes.windll[setter[0]]
+                getattr(dll, setter[1])(setter[2])
+                return
+            except Exception:
+                continue
+        # Fallback: the older SetProcessDPIAware user32 call.
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        # If we can't set it, Tk still works — just may look blurry. Never crash.
+        pass
+
+
+def _system_dpi_scale(root: tk.Misc) -> float:
+    """Return the effective UI scale factor (1.0 = 96 DPI)."""
+    try:
+        import sys
+
+        if sys.platform == "win32":
+            import ctypes
+
+            dpi = ctypes.windll.user32.GetDpiForWindow(int(root.winfo_id()))
+            if dpi and dpi > 0:
+                return dpi / 96.0
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+            if dpi and dpi > 0:
+                return dpi / 96.0
+    except Exception:
+        pass
+    try:
+        return float(root.tk.call("tk", "scaling")) / 1.3333  # Tk scaling ~ 96dpi base
+    except Exception:
+        return 1.0
+
+
 def launch() -> None:
     """Entry point for `python -m agent_eyes.gui.app` or the gui script."""
+    _enable_dpi_awareness()
     root = tk.Tk()
+    root.withdraw()  # build off-screen, show once styled + scaled
     app = AgentEyesApp(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
+    root.deiconify()
     root.mainloop()
 
 
