@@ -21,7 +21,12 @@ import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any, Callable
 
-from .. import LOCAL_BASE_URL, LOCAL_DEFAULT_API_KEY, LOCAL_DEFAULT_MODEL
+from .. import (
+    LOCAL_BASE_URL,
+    LOCAL_DEFAULT_API_KEY,
+    LOCAL_DEFAULT_MODEL,
+    LOCAL_VISION_DIRECT_MODEL,
+)
 from ..config.settings import (
     ALL_LOG_MODES,
     ALL_NET_MODES,
@@ -39,9 +44,7 @@ from ..core.vision_levels import (
     LEVEL_HIGH,
     LEVEL_LOW,
     LEVEL_STANDARD,
-    describe_level,
     get_binding,
-    ui_label,
 )
 from ..utils.proxy import describe_net_mode
 
@@ -297,25 +300,22 @@ class AgentEyesApp:
         info.pack(fill="x", pady=8)
         self.base_url_var = tk.StringVar(value=LOCAL_BASE_URL)
         self.api_key_var = tk.StringVar(value=LOCAL_DEFAULT_API_KEY)
-        self.model_var = tk.StringVar(value=LOCAL_DEFAULT_MODEL)
         self._labeled_entry(info, "Base URL:", self.base_url_var, 0, copy=True)
         self._labeled_entry(info, "API Key:", self.api_key_var, 1, copy=True)
-        self._labeled_entry(info, "Model:", self.model_var, 2, copy=True)
-        # Show both route model names so users know which to pick (minimal text).
-        ttk.Label(
-            info,
-            text=(
-                "可选模型名：agent-eyes-main-vision（视觉证据交给主模型，默认）\n"
-                "          agent-eyes-vision-direct（视觉模型直接返回，不调用主模型）"
-            ),
-            style="Muted.TLabel",
-            wraplength=int(640 * self._font_scale),
-            justify="left",
-        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        ttk.Button(info, text="一键复制 cc-switch / ZCode 配置", command=self.copy_access_block).grid(
-            row=3, column=1, sticky="w", pady=6
-        )
+        ttk.Label(info, text="可用模型：", style="H2.TLabel").grid(row=2, column=0, sticky="nw", padx=4, pady=(6, 0))
+        models_block = ttk.Frame(info)
+        models_block.grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(models_block, text="1. agent-eyes-main-vision", foreground="#135").pack(anchor="w")
+        ttk.Label(models_block, text="   视觉证据交给主模型。适合分析、修复、代码、方案。", style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(models_block, text="2. agent-eyes-vision-direct", foreground="#135").pack(anchor="w", pady=(4, 0))
+        ttk.Label(models_block, text="   视觉模型直接回答。适合 OCR、转写、描述、提取文字。", style="Muted.TLabel").pack(anchor="w")
+
+        copy_row = ttk.Frame(info)
+        copy_row.grid(row=3, column=1, columnspan=2, sticky="w", pady=8)
+        ttk.Button(copy_row, text="复制主模型分析配置", command=lambda: self.copy_model_block(LOCAL_DEFAULT_MODEL)).pack(side="left")
+        ttk.Button(copy_row, text="复制视觉直返配置", command=lambda: self.copy_model_block(LOCAL_VISION_DIRECT_MODEL)).pack(side="left", padx=6)
+        ttk.Button(copy_row, text="复制全部接入信息", command=self.copy_access_block).pack(side="left")
 
         # Current summary
         summ = ttk.LabelFrame(f, text="当前配置概览", padding=10)
@@ -347,15 +347,16 @@ class AgentEyesApp:
             )
 
     # ==================================================================
-    # VISION PROVIDER + LEVEL
+    # VISION PROVIDER + ROUTE + LEVEL
     # ==================================================================
     def _build_vision(self, parent):
         f = self._scrollable_frame(parent)
-        ttk.Label(f, text="视觉模型 Provider", style="H2.TLabel").pack(anchor="w")
+        ttk.Label(f, text="视觉模型", style="H2.TLabel").pack(anchor="w")
         ttk.Label(
             f,
-            text="视觉模型只生成视觉上下文，不回答用户问题。",
+            text="视觉模型负责看图。它可以直接回答用户，也可以只生成视觉证据交给主模型。",
             style="Muted.TLabel",
+            wraplength=int(640 * self._font_scale),
         ).pack(anchor="w", pady=(0, 10))
 
         form = ttk.Frame(f)
@@ -367,57 +368,85 @@ class AgentEyesApp:
         self.v_net = tk.StringVar()
         self.v_proxy = tk.StringVar()
 
-        self._combo(form, "Provider:", self.v_provider, ["minimax", "custom"], 0)
+        self._combo(form, "服务商 / Provider:", self.v_provider, ["minimax", "custom"], 0)
         self._entry(form, "API Key:", self.v_key, 1, show="*")
         self._show_key_btn(form, self.v_key, 1)
         self._entry(form, "Base URL:", self.v_base, 2)
-        self._entry(form, "Model Name:", self.v_model, 3)
+        self._entry(form, "模型名称 / Model Name:", self.v_model, 3)
         self._combo(form, "网络模式:", self.v_net, list(ALL_NET_MODES), 4)
         self._entry(form, "手动代理 (manual 时生效):", self.v_proxy, 5)
 
-        # Vision level — the ONLY user-facing strength control
-        lf = ttk.LabelFrame(f, text="视觉识别强度 (强绑定底层 detail / prompt preset / max output)", padding=10)
-        lf.pack(fill="x", pady=12)
+        # --- 区域 1：图文处理方式（仅展示/复制/内部测试用，不覆盖外部 model 硬路由）---
+        route_lf = ttk.LabelFrame(f, text="图文处理方式", padding=10)
+        route_lf.pack(fill="x", pady=12)
+        # Internal variable for GUI reference only; external requests still
+        # route by their own model field (see note below).
+        self.response_mode = tk.StringVar(value="vision_to_main")
+        routes = [
+            ("vision_to_main", "视觉证据交给主模型",
+             "MiniMax 先生成视觉证据包，再交给主模型分析。适合修 bug、分析原因、写代码、生成方案、复杂推理。",
+             LOCAL_DEFAULT_MODEL),
+            ("vision_direct", "视觉模型直接回答",
+             "MiniMax 看图后直接返回结果，不再交给主模型。适合 OCR、转写、图片描述、提取图片文字、翻译图片文字、简单读图。更省主模型 token。",
+             LOCAL_VISION_DIRECT_MODEL),
+        ]
+        for val, name, desc, model_name in routes:
+            ttk.Radiobutton(route_lf, text=name, value=val, variable=self.response_mode).pack(anchor="w")
+            ttk.Label(route_lf, text=desc, style="Muted.TLabel",
+                      wraplength=int(640 * self._font_scale)).pack(anchor="w", padx=24)
+            ttk.Label(route_lf, text=f"对应模型名：{model_name}", style="Muted.TLabel",
+                      foreground="#135").pack(anchor="w", padx=24, pady=(0, 4))
+        ttk.Label(
+            route_lf,
+            text="说明：外部客户端请求的实际路由由请求体 model 字段决定，本选项仅用于复制配置和 GUI 内部测试，不会覆盖外部传入的 model。",
+            style="Muted.TLabel",
+            wraplength=int(640 * self._font_scale),
+        ).pack(anchor="w", pady=(6, 0))
+
+        # --- 区域 2：视觉精度（detail 默认倾向，不是输出权限上限）---
+        level_lf = ttk.LabelFrame(f, text="视觉精度", padding=10)
+        level_lf.pack(fill="x", pady=12)
         self.vision_level = tk.StringVar(value=LEVEL_STANDARD)
         levels = [
-            (LEVEL_LOW, "低成本", ui_label(LEVEL_LOW)),
-            (LEVEL_STANDARD, "标准 (推荐)", ui_label(LEVEL_STANDARD)),
-            (LEVEL_HIGH, "高精度", ui_label(LEVEL_HIGH)),
+            (LEVEL_LOW, "低成本", "更快、更省，适合简单图片或快速理解。用户明确要求完整提取时，仍应尽量按用户要求处理。"),
+            (LEVEL_STANDARD, "标准（推荐）", "日常默认，兼顾效果和成本，适合大多数图片和问题。"),
+            (LEVEL_HIGH, "高精度", "更适合小字、复杂图、细节多或需要更充分识别的情况。图片简单时不会强行长篇输出。"),
         ]
         for val, name, desc in levels:
-            rb = ttk.Radiobutton(lf, text=name, value=val, variable=self.vision_level, command=self.on_level_change)
-            rb.pack(anchor="w")
-            ttk.Label(lf, text=desc, style="Muted.TLabel", wraplength=int(640 * self._font_scale)).pack(anchor="w", padx=24)
+            ttk.Radiobutton(level_lf, text=name, value=val, variable=self.vision_level,
+                            command=self.on_level_change).pack(anchor="w")
+            ttk.Label(level_lf, text=desc, style="Muted.TLabel",
+                      wraplength=int(640 * self._font_scale)).pack(anchor="w", padx=24)
         self.level_detail_var = tk.StringVar()
-        ttk.Label(lf, textvariable=self.level_detail_var, foreground="#135", wraplength=int(640 * self._font_scale)).pack(
-            anchor="w", pady=(8, 0)
-        )
+        ttk.Label(level_lf, textvariable=self.level_detail_var, style="Muted.TLabel",
+                  wraplength=int(640 * self._font_scale)).pack(anchor="w", pady=(8, 0))
 
-        # Page actions: save / test / refresh (spec section 2).
+        # Page actions: save / test / reset.
         vacts = ttk.Frame(f)
         vacts.pack(fill="x", pady=8)
         ttk.Button(vacts, text="保存配置", command=self.on_save, style="Accent.TButton").pack(side="left")
         ttk.Button(vacts, text="测试视觉模型", command=lambda: self.run_test("vision")).pack(side="left", padx=6)
-        ttk.Button(vacts, text="刷新当前配置", command=self._refresh_from_settings).pack(side="left")
+        ttk.Button(vacts, text="重置为已保存", command=self.on_reset).pack(side="left")
 
     def on_level_change(self):
-        self.level_detail_var.set("底层绑定: " + describe_level(self.vision_level.get()))
-        if self.vision_level.get() == LEVEL_HIGH:
-            self.level_detail_var.set(
-                self.level_detail_var.get()
-                + "\n⚠ 高精度模式更慢、更贵，仅在你确实需要复杂/密集内容分析时使用。"
-            )
+        # Grey detail line: detail only, no max_output as user-facing copy.
+        from ..core.vision_levels import get_binding
+        b = get_binding(self.vision_level.get())
+        self.level_detail_var.set(
+            f"当前底层：detail={b.provider_detail}；实际输出由用户要求、图片内容和处理方式共同决定。"
+        )
 
     # ==================================================================
     # MAIN PROVIDER
     # ==================================================================
     def _build_main(self, parent):
         f = self._scrollable_frame(parent)
-        ttk.Label(f, text="主模型 Provider", style="H2.TLabel").pack(anchor="w")
+        ttk.Label(f, text="主模型", style="H2.TLabel").pack(anchor="w")
         ttk.Label(
             f,
-            text="主模型负责最终分析。Agent Eyes 会尽量透传 reasoning / thinking。",
+            text="主模型负责最终分析、修复、写代码或生成方案。只有在“视觉证据交给主模型”模式下会调用主模型；“视觉模型直接回答”模式不会调用主模型。",
             style="Muted.TLabel",
+            wraplength=int(640 * self._font_scale),
         ).pack(anchor="w", pady=(0, 10))
 
         form = ttk.Frame(f)
@@ -430,21 +459,21 @@ class AgentEyesApp:
         self.m_net = tk.StringVar()
         self.m_proxy = tk.StringVar()
 
-        self._combo(form, "Provider:", self.m_provider, ["deepseek", "glm", "custom"], 0)
+        self._combo(form, "服务商 / Provider:", self.m_provider, ["deepseek", "glm", "custom"], 0)
         self._entry(form, "API Key:", self.m_key, 1, show="*")
         self._show_key_btn(form, self.m_key, 1)
         self._entry(form, "Base URL:", self.m_base, 2)
-        self._entry(form, "Model Name:", self.m_model, 3)
+        self._entry(form, "模型名称 / Model Name:", self.m_model, 3)
         self._check(form, "启用 thinking / reasoning 透传", self.m_reasoning, 4)
         self._combo(form, "网络模式:", self.m_net, list(ALL_NET_MODES), 5)
         self._entry(form, "手动代理 (manual 时生效):", self.m_proxy, 6)
 
-        # Page actions: save / test / refresh (spec section 3).
+        # Page actions: save / test / reset.
         macts = ttk.Frame(f)
         macts.pack(fill="x", pady=8)
         ttk.Button(macts, text="保存配置", command=self.on_save, style="Accent.TButton").pack(side="left")
         ttk.Button(macts, text="测试主模型", command=lambda: self.run_test("main")).pack(side="left", padx=6)
-        ttk.Button(macts, text="刷新当前配置", command=self._refresh_from_settings).pack(side="left")
+        ttk.Button(macts, text="重置为已保存", command=self.on_reset).pack(side="left")
 
     # ==================================================================
     # BEHAVIOR / PRIVACY / BUDGET
@@ -502,7 +531,7 @@ class AgentEyesApp:
         bacts = ttk.Frame(f)
         bacts.pack(fill="x", pady=10)
         ttk.Button(bacts, text="保存配置", command=self.on_save, style="Accent.TButton").pack(side="left")
-        ttk.Button(bacts, text="刷新当前配置", command=self._refresh_from_settings).pack(side="left", padx=6)
+        ttk.Button(bacts, text="重置为已保存", command=self.on_reset).pack(side="left", padx=6)
         ttk.Button(bacts, text="打开配置目录", command=self.open_config_dir).pack(side="left", padx=6)
         ttk.Button(bacts, text="清空缓存", command=self.clear_cache).pack(side="left", padx=6)
         ttk.Button(bacts, text="清空日志", command=self.clear_logs).pack(side="left")
@@ -540,16 +569,14 @@ class AgentEyesApp:
         self.log_text.configure(state=tk.DISABLED)
 
     # ==================================================================
-    # STATUS BAR
+    # STATUS BAR (no duplicate save buttons here — each page has its own)
     # ==================================================================
     def _build_status_bar(self):
         bar = ttk.Frame(self.root, relief="sunken", padding=(8, 4))
         bar.pack(side="bottom", fill="x")
-        self.save_btn = ttk.Button(bar, text="保存配置", command=self.on_save, style="Accent.TButton")
-        self.save_btn.pack(side="left")
-        ttk.Button(bar, text="重置为已保存", command=self._refresh_from_settings).pack(side="left", padx=4)
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(bar, textvariable=self.status_var).pack(side="right")
+        ttk.Label(bar, text="提示：各配置页内均有“保存配置”按钮。", style="Muted.TLabel").pack(side="left")
 
     # ==================================================================
     # Form helpers
@@ -601,7 +628,6 @@ class AgentEyesApp:
         s = self.settings
         self.base_url_var.set(f"http://{s.local_host}:{s.local_port}/v1")
         self.api_key_var.set(s.local_api_key)
-        self.model_var.set(s.local_model)
 
         self.v_provider.set(s.vision.provider)
         self.v_key.set(s.vision.api_key)
@@ -696,6 +722,8 @@ class AgentEyesApp:
     # Actions
     # ==================================================================
     def on_save(self):
+        if not messagebox.askyesno("确认保存", "确认保存当前配置吗？"):
+            return
         new = self._collect_settings()
         # Warn when enabling full log mode (spec 14).
         if new.log_mode == LOG_FULL:
@@ -714,6 +742,29 @@ class AgentEyesApp:
             pass
         self._refresh_summary()
         self.set_status("配置已保存。")
+        messagebox.showinfo("保存成功", "配置已保存。")
+
+    def on_reset(self):
+        """Reset the form to the last saved config (discard unsaved edits)."""
+        if not messagebox.askyesno(
+            "确认重置",
+            "确定放弃当前未保存修改，并恢复为已保存配置吗？",
+        ):
+            return
+        self._refresh_from_settings()
+        self.set_status("已恢复为已保存配置。")
+        messagebox.showinfo("已重置", "已恢复为已保存配置。")
+
+    def copy_model_block(self, model_name: str):
+        """Copy a single model's access block (for pasting into a client)."""
+        s = self._collect_settings()
+        block = (
+            f"Base URL: http://{s.local_host}:{s.local_port}/v1\n"
+            f"API Key: {s.local_api_key}\n"
+            f"Model: {model_name}\n"
+        )
+        self.copy(block)
+        messagebox.showinfo("已复制", f"已复制该模型接入信息：\n{model_name}")
 
     # ------------------------------------------------------------------
     # Gateway state machine (spec section 4.3): stopped|starting|running|stopping|failed
@@ -856,7 +907,8 @@ class AgentEyesApp:
                 return
             ok, detail = self._health_check(host, port, timeout=1.5)
             if ok:
-                self._set_gateway_state("running", host, port, msg=f"网关已启动。模型: {detail}")
+                self._set_gateway_state("running", host, port, msg=f"本地网关已启动。模型: {detail}")
+                messagebox.showinfo("网关已启动", "本地网关已启动。")
                 return
             # If the uvicorn thread already crashed, surface its real error.
             if self._serve_error:
@@ -875,6 +927,8 @@ class AgentEyesApp:
 
     def on_stop(self):
         if self._gateway_state not in ("running", "starting", "failed"):
+            return
+        if not messagebox.askyesno("确认停止网关", "确定停止本地网关吗？"):
             return
         host = self.settings.local_host
         port = self.settings.local_port
@@ -903,7 +957,7 @@ class AgentEyesApp:
             return
         self._server = None
         self._server_stop = None
-        self._set_gateway_state("stopped", msg="网关已停止。")
+        self._set_gateway_state("stopped", msg="本地网关已停止。")
 
     # ------------------------------------------------------------------
     # Gateway status refresh (spec section 1): probe /v1/health + /v1/models.
@@ -1089,9 +1143,9 @@ class AgentEyesApp:
         body = "\n".join(lines)
         self.set_status(f"测试完成: {'通过 ✓' if all_ok else '存在失败 ✗'}")
         if all_ok:
-            messagebox.showinfo("测试结果", f"通过 ✓\n\n{body}")
+            messagebox.showinfo("测试成功", f"测试成功。\n\n{body}")
         else:
-            messagebox.showwarning("测试结果", f"存在失败 ✗\n\n{body}")
+            messagebox.showwarning("测试失败", f"存在失败 ✗\n\n{body}")
 
     def refresh_cost(self):
         s = self._collect_settings()
@@ -1125,7 +1179,7 @@ class AgentEyesApp:
 
     def reset_cost(self):
         """Reset the in-process cost ledger to zero (spec section 5.5)."""
-        if not messagebox.askyesno("确认", "确认重置成本统计（累计归零）？日志文件不会被删除。"):
+        if not messagebox.askyesno("确认重置成本统计", "确定重置成本统计吗？此操作不可撤销。"):
             return
         try:
             from ..core.router import build_context
@@ -1134,6 +1188,7 @@ class AgentEyesApp:
             ctx.cost.reset()
             self.set_status("成本统计已重置。")
             self.refresh_cost()
+            messagebox.showinfo("已重置", "成本统计已重置。")
         except Exception as exc:  # noqa: BLE001
             self.set_status(f"重置失败: {type(exc).__name__}")
 
@@ -1216,24 +1271,26 @@ class AgentEyesApp:
         self.log_text.configure(state=tk.DISABLED)
 
     def clear_logs(self):
-        if not messagebox.askyesno("确认", "确认清空所有调用日志？此操作不可撤销。"):
+        if not messagebox.askyesno("确认清空日志", "确定清空日志吗？此操作不可撤销。"):
             return
         from ..logs.usage_logger import UsageLogger
 
         UsageLogger(self.settings).clear()
         self.set_status("日志已清空。")
         self.refresh_cost()
+        messagebox.showinfo("已清空", "日志已清空。")
 
     def clear_cache(self):
         """Clear the in-process vision result cache (spec section 4.4)."""
-        if not messagebox.askyesno("确认", "确认清空视觉结果缓存？下次相同图片会重新调用视觉模型。"):
+        if not messagebox.askyesno("确认清空缓存", "确定清空缓存吗？此操作不可撤销。"):
             return
         try:
             from ..core.router import build_context
 
             ctx = build_context(self._collect_settings())
             ctx.router.pipeline.cache.clear()
-            self.set_status("视觉结果缓存已清空。")
+            self.set_status("缓存已清空。")
+            messagebox.showinfo("已清空", "缓存已清空。")
         except Exception as exc:  # noqa: BLE001
             self.set_status(f"清空缓存失败: {type(exc).__name__}")
 
