@@ -300,16 +300,46 @@ def responses_sse_stream(
 ) -> Iterator[str]:
     """Yield a complete Responses-API SSE lifecycle for a streaming request.
 
-    Critical fix (spec section 3): do NOT block on router.handle() before
-    sending the first event. We:
-      1. Immediately send response.created (+ in_progress) so Codex sees activity.
-      2. Run router.handle() in a background thread.
-      3. Emit SSE heartbeat comments every ~1.5s while waiting (keeps the
-         connection alive so Codex doesn't time out and reconnect).
-      4. When the result arrives, emit the full lifecycle and complete.
+    Each event's data JSON carries ``type`` (matching the event name) and a
+    monotonically increasing ``sequence_number``. The response.created /
+    in_progress / completed events nest the full response object under a
+    ``response`` key (not at the data top level) — this is the structure Codex
+    expects. See the spec fix doc section 2/3.
     """
     resp_id = _resp_id()
     msg_id = "msg_" + uuid.uuid4().hex[:24]
+    _seq = 0  # sequence counter
+
+    def _next_seq() -> int:
+        nonlocal _seq
+        _seq += 1
+        return _seq
+
+    # Build a full response object (reused across created/in_progress/completed).
+    def _response_obj(status: str, text: str | None = None, usage: dict | None = None) -> dict[str, Any]:
+        content = []
+        if text is not None:
+            content = [{"type": "output_text", "text": text, "annotations": []}]
+        return {
+            "id": resp_id,
+            "object": "response",
+            "created_at": _ts(),
+            "model": model_name,
+            "status": status,
+            "output": [
+                {
+                    "id": msg_id,
+                    "type": "message",
+                    "status": status,
+                    "role": "assistant",
+                    "content": content,
+                }
+            ],
+            "output_text": text,
+            "usage": usage or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
+
+    send_done = _os.environ.get("AGENT_EYES_RESPONSES_SEND_DONE", "1") != "0"
 
     # ---- Diagnostic: log the real Codex request summary ----
     if raw_body is not None:
@@ -320,44 +350,39 @@ def responses_sse_stream(
         route = router.resolve_route(request)
     except Exception:
         route = "vision_to_main"
-    _diag_log(f"STREAM model={model_name} route={route} stream=true fake_ok={fake_ok}")
+    _diag_log(f"STREAM model={model_name} route={route} stream=true fake_ok={fake_ok} send_done={send_done}")
 
-    # ---- 1. IMMEDIATELY send response.created (before any provider work) ----
+    # ---- 1. response.created (immediate) ----
     yield _sse(
         "response.created",
         {
-            "id": resp_id,
-            "object": "response",
-            "created_at": _ts(),
-            "model": model_name,
-            "status": "in_progress",
-            "output": [],
-            "output_text": None,
+            "type": "response.created",
+            "sequence_number": _next_seq(),
+            "response": _response_obj("in_progress"),
         },
     )
     _diag_log("SENT response.created (immediate)")
 
-    # ---- 2. Send in_progress event ----
+    # ---- 2. response.in_progress ----
     yield _sse(
         "response.in_progress",
         {
             "type": "response.in_progress",
-            "id": resp_id,
-            "object": "response",
-            "status": "in_progress",
-            "model": model_name,
+            "sequence_number": _next_seq(),
+            "response": _response_obj("in_progress"),
         },
     )
 
-    # ---- 3. output_item.added + content_part.added (early, before answer) ----
+    # ---- 3. output_item.added + content_part.added (early) ----
     yield _sse(
         "response.output_item.added",
         {
             "type": "response.output_item.added",
+            "sequence_number": _next_seq(),
             "output_index": 0,
             "item": {
-                "type": "message",
                 "id": msg_id,
+                "type": "message",
                 "status": "in_progress",
                 "role": "assistant",
                 "content": [],
@@ -368,10 +393,11 @@ def responses_sse_stream(
         "response.content_part.added",
         {
             "type": "response.content_part.added",
+            "sequence_number": _next_seq(),
             "item_id": msg_id,
             "output_index": 0,
             "content_index": 0,
-            "part": {"type": "output_text", "text": ""},
+            "part": {"type": "output_text", "text": "", "annotations": []},
         },
     )
 
@@ -385,7 +411,6 @@ def responses_sse_stream(
     result_holder: dict[str, Any] = {}
 
     if fake_ok:
-        # Diagnostic mode: skip all providers, return fixed "ok".
         text = "ok"
         _diag_log("FAKE_OK: skipping providers, returning 'ok'")
     else:
@@ -402,11 +427,8 @@ def responses_sse_stream(
         worker.start()
         _diag_log("worker thread started, waiting with heartbeat...")
 
-        # Heartbeat loop: emit SSE comment lines every 1.5s to keep Codex alive.
         heartbeat_interval = 1.5
         while worker.is_alive():
-            # A comment line (": keepalive") is valid SSE and ignored by clients
-            # but keeps the TCP connection active so Codex doesn't reconnect.
             yield ": keepalive\n\n"
             worker.join(timeout=heartbeat_interval)
 
@@ -438,26 +460,24 @@ def responses_sse_stream(
         yield _sse(
             "response.failed",
             {
-                "id": resp_id,
-                "object": "response",
-                "model": model_name,
-                "status": "failed",
-                "error": {"message": fail_msg, "type": fail_layer},
-                "output": [],
-                "output_text": None,
+                "type": "response.failed",
+                "sequence_number": _next_seq(),
+                "response": _response_obj("failed"),
             },
         )
         _diag_log("SENT response.failed")
-        yield "data: [DONE]\n\n"
-        _diag_log("SENT [DONE] (error path)")
+        if send_done:
+            yield "data: [DONE]\n\n"
+            _diag_log("SENT [DONE] (error path)")
         return
 
-    # ---- 6. output_text.delta (full text, chunked) ----
+    # ---- 6. output_text.delta (reasoning + text, chunked) ----
     if reasoning:
         yield _sse(
             "response.output_text.delta",
             {
                 "type": "response.output_text.delta",
+                "sequence_number": _next_seq(),
                 "item_id": msg_id,
                 "output_index": 0,
                 "content_index": 0,
@@ -470,6 +490,7 @@ def responses_sse_stream(
                 "response.output_text.delta",
                 {
                     "type": "response.output_text.delta",
+                    "sequence_number": _next_seq(),
                     "item_id": msg_id,
                     "output_index": 0,
                     "content_index": 0,
@@ -482,6 +503,7 @@ def responses_sse_stream(
         "response.output_text.done",
         {
             "type": "response.output_text.done",
+            "sequence_number": _next_seq(),
             "item_id": msg_id,
             "output_index": 0,
             "content_index": 0,
@@ -494,10 +516,11 @@ def responses_sse_stream(
         "response.content_part.done",
         {
             "type": "response.content_part.done",
+            "sequence_number": _next_seq(),
             "item_id": msg_id,
             "output_index": 0,
             "content_index": 0,
-            "part": {"type": "output_text", "text": text},
+            "part": {"type": "output_text", "text": text, "annotations": []},
         },
     )
 
@@ -506,45 +529,41 @@ def responses_sse_stream(
         "response.output_item.done",
         {
             "type": "response.output_item.done",
+            "sequence_number": _next_seq(),
             "output_index": 0,
             "item": {
-                "type": "message",
                 "id": msg_id,
+                "type": "message",
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": text}],
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
             },
         },
     )
 
     # ---- 10. response.completed ----
-    yield _sse(
-        "response.completed",
-        {
-            "id": resp_id,
-            "object": "response",
-            "created_at": _ts(),
-            "model": model_name,
-            "status": "completed",
-            "output": [
-                {
-                    "type": "message",
-                    "id": msg_id,
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": text}],
-                }
-            ],
-            "output_text": text,
-            "usage": {
-                "input_tokens": int(usage.get("prompt_tokens", 0)),
-                "output_tokens": int(usage.get("completion_tokens", 0)),
-                "total_tokens": int(usage.get("total_tokens", 0)),
-            },
-        },
+    completed_usage = {
+        "input_tokens": int(usage.get("prompt_tokens", 0)),
+        "output_tokens": int(usage.get("completion_tokens", 0)),
+        "total_tokens": int(usage.get("total_tokens", 0)),
+    }
+    completed_data = {
+        "type": "response.completed",
+        "sequence_number": _next_seq(),
+        "response": _response_obj("completed", text=text, usage=completed_usage),
+    }
+    yield _sse("response.completed", completed_data)
+    _diag_log(
+        f"SENT response.completed | type={completed_data['type']} "
+        f"seq={completed_data['sequence_number']} "
+        f"response.status={completed_data['response']['status']} "
+        f"response.output_text={completed_data['response']['output_text']!r} "
+        f"output[0].status={completed_data['response']['output'][0]['status']}"
     )
-    _diag_log("SENT response.completed")
 
-    # ---- 11. [DONE] ----
-    yield "data: [DONE]\n\n"
-    _diag_log("SENT [DONE] (success path)")
+    # ---- 11. [DONE] (optional, controlled by AGENT_EYES_RESPONSES_SEND_DONE) ----
+    if send_done:
+        yield "data: [DONE]\n\n"
+        _diag_log("SENT [DONE] (success path)")
+    else:
+        _diag_log("SKIPPED [DONE] (send_done=0)")

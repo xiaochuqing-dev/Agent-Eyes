@@ -263,13 +263,18 @@ def test_responses_stream():
             d = _j.loads(b.split("data: ", 1)[1])
             R.check("delta有type字段", "type" in d, str(sorted(d.keys())))
             break
-    # response.completed must carry output_text at top level.
+    # response.completed: data must have type, sequence_number, response (nested).
     for b in blocks:
         if b.startswith("event: response.completed"):
             import json as _j
             d = _j.loads(b.split("data: ", 1)[1])
-            R.check("completed有output_text", "output_text" in d and d["output_text"] == "stream-text-here", str(d.get("output_text")))
-            R.check("completed有status=completed", d.get("status") == "completed")
+            R.check("completed有type=response.completed", d.get("type") == "response.completed", str(d.get("type")))
+            R.check("completed有sequence_number", "sequence_number" in d and isinstance(d["sequence_number"], int))
+            R.check("completed有response字段", "response" in d)
+            resp_obj = d.get("response", {})
+            R.check("completed.response有output_text", resp_obj.get("output_text") == "stream-text-here", str(resp_obj.get("output_text")))
+            R.check("completed.response.status=completed", resp_obj.get("status") == "completed")
+            R.check("completed.response.output[0].status=completed", resp_obj.get("output", [{}])[0].get("status") == "completed")
             break
 
 
