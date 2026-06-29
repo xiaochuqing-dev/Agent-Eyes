@@ -19,11 +19,19 @@ from typing import Any, Iterator
 from ..config.settings import Settings
 from ..core.cost import CallCost, CostTracker
 from ..core.privacy import PrivacyGate
+from ..core.vision_levels import (
+    ROUTE_DIRECT,
+    ROUTE_TO_MAIN,
+    VisionLevelBinding,
+    get_binding,
+    preset_name_for,
+)
 from ..core.vision_pipeline import ProgressFn, VisionPipeline
 from ..logs.usage_logger import UsageLogger
 from ..providers.base import ProviderCallResult, ProviderError
 from ..providers.main_provider import make_main_provider
-from ..utils.image import find_image_blocks
+from ..providers.vision_provider import make_vision_provider
+from ..utils.image import find_image_blocks, resolve_all_images, extract_user_text_from_content
 
 
 @dataclass
@@ -39,6 +47,7 @@ class RoutedResponse:
     error_kind: str = ""
     had_images: bool = False
     vision_used: bool = False
+    response_mode: str = "vision_to_main"  # vision_direct | vision_to_main
 
 
 class Router:
@@ -89,12 +98,167 @@ class Router:
         return kw
 
     # ------------------------------------------------------------------
+    # Explicit routing (dual-route spec section 2).
+    # ------------------------------------------------------------------
+    def resolve_route(self, request: dict[str, Any]) -> str:
+        """Decide the route from the request BEFORE calling any model.
+
+        Priority: request body ``model`` field hard-routes.
+          - model == agent-eyes-vision-direct -> vision_direct
+          - model == agent-eyes-main-vision   -> vision_to_main
+          - anything else / unspecified       -> vision_to_main (legacy default)
+
+        No auto/keyword/model-judger guessing. Deterministic by config/name.
+        """
+        from .. import LOCAL_DEFAULT_MODEL, LOCAL_VISION_DIRECT_MODEL
+
+        model = str(request.get("model") or LOCAL_DEFAULT_MODEL)
+        if model == LOCAL_VISION_DIRECT_MODEL:
+            return ROUTE_DIRECT
+        return ROUTE_TO_MAIN
+
+    def _vision_provider(self, timeout: float | None = None):
+        from ..config.settings import ProviderConfig
+
+        to = timeout if timeout is not None else self.settings.vision_timeout
+        prov = ProviderConfig(
+            provider=self.settings.vision.provider,
+            api_key=self.settings.vision.api_key,
+            base_url=self.settings.vision.base_url,
+            model=self.settings.vision.model,
+            enable_reasoning=self.settings.vision.enable_reasoning,
+            net_mode=self.settings.vision.net_mode,
+            manual_proxy=self.settings.vision.manual_proxy,
+        )
+        p = make_vision_provider(prov)
+        p.timeout = to
+        return p
+
+    def _binding(self) -> VisionLevelBinding:
+        return get_binding(self.settings.vision_level)
+
+    # ------------------------------------------------------------------
+    # DIRECT route: vision model answers the user directly. No JSON, no main.
+    # NEVER calls the main model (spec section 2 hard requirement).
+    # ------------------------------------------------------------------
+    def run_direct(self, request: dict[str, Any]) -> RoutedResponse:
+        from ..core.prompt_presets import get_preset
+        from ..utils.image import find_image_blocks
+
+        messages = request.get("messages") or []
+        binding = self._binding()
+        preset_name = preset_name_for(ROUTE_DIRECT, binding.level)
+        system_prompt = get_preset(preset_name)
+        user_text = _collect_user_text(messages)
+        had_images = bool(find_image_blocks(messages))
+
+        # Resolve images if present (direct mode still passes them to vision).
+        images = []
+        if had_images:
+            try:
+                images = resolve_all_images(find_image_blocks(messages))
+            except Exception as exc:  # noqa: BLE001
+                self._log_vision_direct(0, 0, had_images, binding, success=False,
+                                        error=str(exc), kind="image_error")
+                return RoutedResponse(content="", model=str(request.get("model") or ""),
+                                      error=f"图片处理失败: {type(exc).__name__}",
+                                      error_kind="image_error", had_images=True, vision_used=False,
+                                      response_mode=ROUTE_DIRECT)
+
+        provider = self._vision_provider()
+        try:
+            res = provider.generate_context(system_prompt, user_text, images, binding)
+        except ProviderError as exc:
+            self._log_vision_direct(0, 0, had_images, binding, success=False,
+                                    error=str(exc), kind=exc.kind)
+            return RoutedResponse(content="", model=str(request.get("model") or ""),
+                                  error=str(exc), error_kind=exc.kind,
+                                  had_images=had_images, vision_used=True, response_mode=ROUTE_DIRECT)
+
+        # Direct mode: NO JSON parsing, NO partial, NO overreach. The vision
+        # output is the user-facing answer as-is. Only log + wrap.
+        self._log_vision_direct(res.prompt_tokens, res.completion_tokens, had_images,
+                                binding, success=True)
+        return RoutedResponse(
+            content=res.content,
+            reasoning=None,  # direct mode does not surface reasoning
+            usage=res.usage,
+            finish_reason=res.finish_reason,
+            model=str(request.get("model") or ""),
+            had_images=had_images,
+            vision_used=True,
+            response_mode=ROUTE_DIRECT,
+        )
+
+    def run_direct_stream(self, request: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        from ..core.prompt_presets import get_preset
+
+        messages = request.get("messages") or []
+        binding = self._binding()
+        preset_name = preset_name_for(ROUTE_DIRECT, binding.level)
+        system_prompt = get_preset(preset_name)
+        user_text = _collect_user_text(messages)
+        had_images = bool(find_image_blocks(messages))
+        images = []
+        if had_images:
+            try:
+                images = resolve_all_images(find_image_blocks(messages))
+            except Exception as exc:  # noqa: BLE001
+                yield {"error": f"图片处理失败: {type(exc).__name__}", "error_kind": "image_error"}
+                return
+
+        progress_on = self.settings.progress_mode != "off"
+        if progress_on and had_images:
+            yield {"progress": "[Agent Eyes] 直返模式：视觉模型直接回答中……"}
+
+        provider = self._vision_provider()
+        pt = ct = 0
+        try:
+            for delta in provider.stream(
+                provider.build_vision_messages(system_prompt, user_text, images, binding),
+                max_tokens=binding.max_vision_output,
+                temperature=binding.temperature,
+            ):
+                if "usage" in delta:
+                    u = delta["usage"]
+                    pt = int(u.get("prompt_tokens", 0))
+                    ct = int(u.get("completion_tokens", 0))
+                yield delta
+        except ProviderError as exc:
+            self._log_vision_direct(pt, ct, had_images, binding, success=False,
+                                    error=str(exc), kind=exc.kind)
+            yield {"error": str(exc), "error_kind": exc.kind}
+            return
+        self._log_vision_direct(pt, ct, had_images, binding, success=True)
+
+    def _log_vision_direct(self, pt, ct, had_images, binding, success, error="", kind=""):
+        cost_cny = self.cost.estimate("vision", pt, ct)
+        call = CallCost(
+            role="vision_direct",
+            provider=self.settings.vision.provider,
+            model=self.settings.vision.model,
+            prompt_tokens=pt, completion_tokens=ct, total_tokens=pt + ct,
+            cost_cny=cost_cny, had_image=had_images, vision_level=binding.level,
+            success=success, error_kind=kind or ("success" if success else "provider_error"),
+            message=error[:200] if not success else "",
+        )
+        self.cost.record(call)
+        self.logger.log_call(call)
+
+    # ------------------------------------------------------------------
     # Non-streaming
     # ------------------------------------------------------------------
     def handle(self, request: dict[str, Any]) -> RoutedResponse:
+        # Explicit routing FIRST, before any model call (spec section 2).
+        route = self.resolve_route(request)
+        if route == ROUTE_DIRECT:
+            return self.run_direct(request)
+        return self._handle_to_main(request)
+
+    def _handle_to_main(self, request: dict[str, Any]) -> RoutedResponse:
         messages = request.get("messages") or []
         had_images = bool(find_image_blocks(messages))
-        model = self.settings.local_model
+        model = str(request.get("model") or self.settings.local_model)
 
         if had_images:
             vres = self.pipeline.run(messages, progress=None)
@@ -106,6 +270,7 @@ class Router:
                     error_kind=vres.error_kind or "provider_error",
                     had_images=True,
                     vision_used=False,
+                    response_mode=ROUTE_TO_MAIN,
                 )
             forward_messages = vres.rewritten_messages
             vision_used = vres.packet is not None
@@ -125,6 +290,7 @@ class Router:
                 error_kind=exc.kind,
                 had_images=had_images,
                 vision_used=vision_used,
+                response_mode=ROUTE_TO_MAIN,
             )
 
         self._log_main(
@@ -141,6 +307,7 @@ class Router:
             model=model,
             had_images=had_images,
             vision_used=vision_used,
+            response_mode=ROUTE_TO_MAIN,
         )
 
     # ------------------------------------------------------------------
@@ -148,6 +315,16 @@ class Router:
     # Delta keys: progress | reasoning | content | usage | finish_reason | error
     # ------------------------------------------------------------------
     def handle_stream(
+        self, request: dict[str, Any]
+    ) -> Iterator[dict[str, Any]]:
+        # Explicit routing FIRST, before any model call (spec section 2).
+        route = self.resolve_route(request)
+        if route == ROUTE_DIRECT:
+            yield from self.run_direct_stream(request)
+            return
+        yield from self._handle_to_main_stream(request)
+
+    def _handle_to_main_stream(
         self, request: dict[str, Any]
     ) -> Iterator[dict[str, Any]]:
         messages = request.get("messages") or []
@@ -236,6 +413,14 @@ class Router:
         )
         self.cost.record(call)
         self.logger.log_call(call)
+
+
+def _collect_user_text(messages: list[dict[str, Any]]) -> str:
+    """Concatenate the text of the last user message as the focus hint."""
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            return extract_user_text_from_content(msg.get("content"))
+    return ""
 
 
 # ---------------------------------------------------------------------------

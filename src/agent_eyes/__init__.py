@@ -13,7 +13,15 @@ LOCAL_BASE_HOST = "127.0.0.1"
 LOCAL_BASE_PORT = 8866
 LOCAL_BASE_PATH = "/v1"
 LOCAL_DEFAULT_API_KEY = "agent-eyes-local"
+
+# Two explicit route model names (dual-route spec):
+#   agent-eyes-main-vision  -> vision packet -> main model (legacy, kept)
+#   agent-eyes-vision-direct -> vision model answers directly, no main model
 LOCAL_DEFAULT_MODEL = "agent-eyes-main-vision"
+LOCAL_VISION_DIRECT_MODEL = "agent-eyes-vision-direct"
+
+# Both model names advertised by /v1/models.
+LOCAL_MODELS = (LOCAL_DEFAULT_MODEL, LOCAL_VISION_DIRECT_MODEL)
 
 # User-facing Base URL shown to clients.
 LOCAL_BASE_URL = f"http://{LOCAL_BASE_HOST}:{LOCAL_BASE_PORT}{LOCAL_BASE_PATH}"

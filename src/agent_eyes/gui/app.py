@@ -301,6 +301,17 @@ class AgentEyesApp:
         self._labeled_entry(info, "Base URL:", self.base_url_var, 0, copy=True)
         self._labeled_entry(info, "API Key:", self.api_key_var, 1, copy=True)
         self._labeled_entry(info, "Model:", self.model_var, 2, copy=True)
+        # Show both route model names so users know which to pick (minimal text).
+        ttk.Label(
+            info,
+            text=(
+                "可选模型名：agent-eyes-main-vision（视觉证据交给主模型，默认）\n"
+                "          agent-eyes-vision-direct（视觉模型直接返回，不调用主模型）"
+            ),
+            style="Muted.TLabel",
+            wraplength=int(640 * self._font_scale),
+            justify="left",
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         ttk.Button(info, text="一键复制 cc-switch / ZCode 配置", command=self.copy_access_block).grid(
             row=3, column=1, sticky="w", pady=6

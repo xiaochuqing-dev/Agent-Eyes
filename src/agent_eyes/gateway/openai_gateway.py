@@ -50,7 +50,9 @@ def create_app() -> FastAPI:
     @app.get("/v1/models")
     async def list_models():
         ctx = get_context()
-        return models_list(ctx.settings.local_model)
+        from .. import LOCAL_MODELS
+
+        return models_list(*LOCAL_MODELS)
 
     @app.get("/v1/health")
     async def health():
@@ -91,7 +93,11 @@ def create_app() -> FastAPI:
             )
 
         stream = bool(body.get("stream", False))
-        model_name = ctx.settings.local_model
+        # The requested model drives routing (vision_direct vs vision_to_main).
+        # Default to the legacy main-vision model for back-compat.
+        from .. import LOCAL_DEFAULT_MODEL
+
+        model_name = str(body.get("model") or LOCAL_DEFAULT_MODEL)
 
         if stream:
             return StreamingResponse(

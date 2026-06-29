@@ -86,15 +86,15 @@ def stream_chunk(
     return chunk
 
 
-def models_list(model_name: str) -> dict[str, Any]:
-    return {
-        "object": "list",
-        "data": [
-            {
-                "id": model_name,
-                "object": "model",
-                "created": _ts(),
-                "owned_by": "agent-eyes",
-            }
-        ],
-    }
+def models_list(*model_names: str) -> dict[str, Any]:
+    """Advertise one or more model names (dual-route: main-vision + direct)."""
+    data = [
+        {
+            "id": name,
+            "object": "model",
+            "created": _ts(),
+            "owned_by": "agent-eyes",
+        }
+        for name in model_names
+    ]
+    return {"object": "list", "data": data}

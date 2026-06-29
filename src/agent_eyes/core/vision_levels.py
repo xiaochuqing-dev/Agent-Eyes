@@ -43,14 +43,15 @@ LEVEL_ALIASES: dict[str, str] = {
 
 ALL_LEVELS = (LEVEL_LOW, LEVEL_STANDARD, LEVEL_HIGH)
 
-# Spec fix section 3: max_vision_output is a range. We pick a concrete value
-# per level so the provider has a deterministic number to send. Values raised
-# modestly from the original (low 1300->1800, standard 2300->3200) per the fix
-# spec, while still bounded — NOT a brute-force blow-up to 5000+/8000+.
+# max_vision_output is a GENEROUS TECHNICAL ceiling, not a business/output cap.
+# Per the dual-route spec: a low max_output must NOT truncate a user's explicit
+# "full OCR" request, and B-layer must not reject long outputs. So we raise
+# these well above the level's default density so normal output is never cut,
+# while still bounding runaway generation as a technical safety net.
 MAX_VISION_OUTPUT_BAND: dict[str, tuple[int, int]] = {
-    LEVEL_LOW: (1500, 2000),
-    LEVEL_STANDARD: (2800, 3500),
-    LEVEL_HIGH: (3500, 5000),
+    LEVEL_LOW: (3000, 4000),
+    LEVEL_STANDARD: (4000, 6000),
+    LEVEL_HIGH: (6000, 8000),
 }
 
 
@@ -60,15 +61,18 @@ class VisionLevelBinding:
 
     Upper layers (providers, gateway, GUI) receive this object and never
     assemble these fields themselves.
+
+    ``prompt_preset`` is the CONTEXT-mode preset name (context_low / ...). The
+    DIRECT-mode preset for the same level is derived via preset_name_for(route).
     """
 
     level: str
     provider_detail: str  # "low" | "default" | "high"
-    prompt_preset: str  # "compact" | "balanced" | "rich"
-    max_vision_output: int  # concrete token cap within the band
+    prompt_preset: str  # context_* preset name for this level
+    max_vision_output: int  # generous technical ceiling (NOT a business cap)
     vision_thinking: bool  # always False in V1.0 (spec section 9)
     progress_mode: str  # "compact" in V1.0
-    temperature: float = 0.0  # spec fix 3: deterministic output, 0 for all levels
+    temperature: float = 0.0  # deterministic output, 0 for all levels
 
     @property
     def output_band(self) -> tuple[int, int]:
@@ -82,8 +86,8 @@ _BINDINGS: dict[str, VisionLevelBinding] = {
     LEVEL_LOW: VisionLevelBinding(
         level=LEVEL_LOW,
         provider_detail="low",
-        prompt_preset="compact",
-        max_vision_output=1800,
+        prompt_preset="context_low",
+        max_vision_output=3500,
         vision_thinking=False,
         progress_mode="compact",
         temperature=0.0,
@@ -91,8 +95,8 @@ _BINDINGS: dict[str, VisionLevelBinding] = {
     LEVEL_STANDARD: VisionLevelBinding(
         level=LEVEL_STANDARD,
         provider_detail="default",
-        prompt_preset="balanced",
-        max_vision_output=3200,
+        prompt_preset="context_standard",
+        max_vision_output=5000,
         vision_thinking=False,
         progress_mode="compact",
         temperature=0.0,
@@ -100,13 +104,33 @@ _BINDINGS: dict[str, VisionLevelBinding] = {
     LEVEL_HIGH: VisionLevelBinding(
         level=LEVEL_HIGH,
         provider_detail="high",
-        prompt_preset="rich",
-        max_vision_output=4200,
+        prompt_preset="context_high",
+        max_vision_output=7000,
         vision_thinking=False,
         progress_mode="compact",
         temperature=0.0,
     ),
 }
+
+# Route identifiers (spec section 2).
+ROUTE_DIRECT = "vision_direct"  # vision model answers directly, no main model
+ROUTE_TO_MAIN = "vision_to_main"  # vision packet -> main model
+
+# Level -> preset suffix. The route picks the prefix ("direct_" vs "context_").
+_LEVEL_SUFFIX = {LEVEL_LOW: "low", LEVEL_STANDARD: "standard", LEVEL_HIGH: "high"}
+
+
+def preset_name_for(route: str, level: str) -> str:
+    """Return the preset name for a (route, level) pair.
+
+    route in {vision_direct, vision_to_main}; level in {low, standard, high}.
+    direct route -> direct_<level>; to_main route -> context_<level>.
+    """
+    canonical_level = normalize_level(level)
+    suffix = _LEVEL_SUFFIX[canonical_level]
+    if route == ROUTE_DIRECT:
+        return f"direct_{suffix}"
+    return f"context_{suffix}"
 
 
 def normalize_level(value: str) -> str:

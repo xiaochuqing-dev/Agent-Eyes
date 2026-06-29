@@ -22,9 +22,24 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo ===== 1/2 视觉输出解析回归测试 =====
 python scripts/offline_vision_parser_test.py
+if errorlevel 1 goto :failed
 
-REM 保留窗口查看结果
+echo.
+echo ===== 2/2 双路由测试 =====
+python scripts/offline_route_test.py
+if errorlevel 1 goto :failed
+
+echo.
+echo ===== 全部离线测试通过 =====
+goto :done
+
+:failed
+echo.
+echo [错误] 存在测试失败，见上方输出。
+
+:done
 echo.
 pause
 endlocal
