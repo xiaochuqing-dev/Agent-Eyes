@@ -232,10 +232,14 @@ def test_responses_stream():
     blocks = [b for b in raw.split("\n\n") if b.strip()]
     # Every event block must have BOTH an event: line and a data: line.
     # The final "data: [DONE]" block is data-only (no event:) by design.
+    # Heartbeat comment blocks (": keepalive") are also event-less by design.
     for i, b in enumerate(blocks):
         is_done = "[DONE]" in b
+        is_heartbeat = b.startswith(":")
         if is_done:
             R.check(f"block{i}是data-only DONE块", b.startswith("data: "), f"block {i}: {b[:40]!r}")
+        elif is_heartbeat:
+            R.check(f"block{i}是heartbeat注释块", b.startswith(": keepalive"), f"block {i}: {b[:40]!r}")
         else:
             R.check(f"block{i}有event行", b.startswith("event: "), f"block {i}: {b[:40]!r}")
             R.check(f"block{i}有data行", "\ndata: " in b, f"block {i}")
@@ -301,6 +305,71 @@ def test_responses_stream_error():
     if p.exists(): p.unlink()
 
 
+def test_responses_fake_ok():
+    print("[13] AGENT_EYES_RESPONSES_FAKE_OK 模式：不调 provider，返回 ok，完整生命周期")
+    import os
+    os.environ["AGENT_EYES_RESPONSES_FAKE_OK"] = "1"
+    # reload so the env var takes effect
+    import importlib
+    import agent_eyes.gateway.responses as resp_mod
+    importlib.reload(resp_mod)
+    app, vh, mh = _make_app()
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "hi", "stream": True})
+    R.check("fake_ok 200", r.status_code == 200, str(r.status_code))
+    events = [b.split("\n")[0][7:] for b in r.text.split("\n\n") if b.startswith("event: ")]
+    R.check("fake_ok有created", "response.created" in events)
+    R.check("fake_ok有delta", "response.output_text.delta" in events)
+    R.check("fake_ok有completed", "response.completed" in events)
+    R.check("fake_ok有DONE", "data: [DONE]" in r.text)
+    R.check("fake_ok文本是ok", '"ok"' in r.text)
+    # providers NOT called in fake_ok mode
+    R.check("fake_ok未调vision", _vcall(vh) == 0)
+    R.check("fake_ok未调main", _mcall(mh) == 0)
+    del os.environ["AGENT_EYES_RESPONSES_FAKE_OK"]
+    importlib.reload(resp_mod)
+
+
+def test_responses_heartbeat():
+    print("[14] 慢 provider 期间发送 heartbeat 保活，completed 仍在 DONE 前")
+    import time, os
+    os.environ.pop("AGENT_EYES_RESPONSES_FAKE_OK", None)
+    import importlib
+    import agent_eyes.gateway.responses as resp_mod
+    importlib.reload(resp_mod)
+    s = Settings()
+    s.vision = ProviderConfig(provider="minimax", api_key="k", base_url="https://x/v1", model="MiniMax-M3", net_mode=NET_DIRECT)
+    s.main = ProviderConfig(provider="deepseek", api_key="k", base_url="https://x", model="deepseek-chat", net_mode=NET_DIRECT)
+    s.vision_level = "standard"
+    s.log_mode = "debug"
+    class SlowMain:
+        def __init__(self, *a, **k): pass
+        timeout = 60
+        def forward(self, messages, **kw):
+            time.sleep(2.5)
+            return ProviderCallResult(content="slow-ok", usage={"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}, finish_reason="stop")
+        def forward_stream(self, messages, **kw): yield {"content": "x"}
+    router_mod.make_main_provider = lambda p: SlowMain()
+    pipeline_mod.make_vision_provider = lambda p: SlowMain()
+    import agent_eyes.gateway.openai_gateway as gw
+    logger = UsageLogger(s, path=Path(__file__).resolve().parent / "_offline_hb.jsonl")
+    cost = CostTracker(s)
+    router = Router(s, cost, logger)
+    gw._ctx = type("Ctx", (), {"router": router, "cost": cost, "logger": logger, "settings": s})()
+    app = create_app()
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "hi", "stream": True})
+    R.check("heartbeat 200", r.status_code == 200, str(r.status_code))
+    R.check("有heartbeat保活", ": keepalive" in r.text)
+    R.check("有created", "event: response.created" in r.text)
+    R.check("有completed", "event: response.completed" in r.text)
+    R.check("有DONE", "data: [DONE]" in r.text)
+    R.check("completed在DONE前", r.text.index("response.completed") < r.text.index("data: [DONE]"))
+    R.check("回答文本在流中", "slow-ok" in r.text)
+    p = Path(__file__).resolve().parent / "_offline_hb.jsonl"
+    if p.exists(): p.unlink()
+
+
 def main() -> int:
     print("Agent Eyes — 离线 Responses API 兼容测试 (不调用任何真实 API)")
     print()
@@ -327,6 +396,10 @@ def main() -> int:
     test_responses_stream()
     print()
     test_responses_stream_error()
+    print()
+    test_responses_fake_ok()
+    print()
+    test_responses_heartbeat()
     p = Path(__file__).resolve().parent / "_offline_resp_usage.jsonl"
     if p.exists():
         p.unlink()

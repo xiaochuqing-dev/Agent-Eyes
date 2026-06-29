@@ -20,6 +20,8 @@ No core logic is duplicated: everything delegates to ``router.handle`` /
 from __future__ import annotations
 
 import json
+import os as _os
+import threading
 import time
 import uuid
 from typing import Any, Iterator
@@ -204,6 +206,9 @@ import os as _os
 
 _resp_logger = _logging.getLogger("agent_eyes.responses")
 _DEBUG = _os.environ.get("AGENT_EYES_DEBUG_RESPONSES", "") == "1"
+# Spec section 6: diagnostic fake-ok mode — skip all providers, return "ok".
+# Used to isolate whether Codex failures are SSE-format issues vs provider-wait.
+_FAKE_OK = _os.environ.get("AGENT_EYES_RESPONSES_FAKE_OK", "") == "1"
 
 _DIAG_PATH = None
 
@@ -295,9 +300,13 @@ def responses_sse_stream(
 ) -> Iterator[str]:
     """Yield a complete Responses-API SSE lifecycle for a streaming request.
 
-    Stable strategy (spec section 3): internally call the NON-streaming
-    ``router.handle()`` to get the full answer, then emit a guaranteed-complete
-    Responses-API SSE event sequence with all fields Codex expects.
+    Critical fix (spec section 3): do NOT block on router.handle() before
+    sending the first event. We:
+      1. Immediately send response.created (+ in_progress) so Codex sees activity.
+      2. Run router.handle() in a background thread.
+      3. Emit SSE heartbeat comments every ~1.5s while waiting (keeps the
+         connection alive so Codex doesn't time out and reconnect).
+      4. When the result arrives, emit the full lifecycle and complete.
     """
     resp_id = _resp_id()
     msg_id = "msg_" + uuid.uuid4().hex[:24]
@@ -306,14 +315,14 @@ def responses_sse_stream(
     if raw_body is not None:
         _diag_log(_summarize_request(raw_body, raw_headers or {}))
 
-    # Determine route for logging.
+    fake_ok = _FAKE_OK
     try:
         route = router.resolve_route(request)
     except Exception:
         route = "vision_to_main"
-    _diag_log(f"STREAM model={model_name} route={route} stream=true")
+    _diag_log(f"STREAM model={model_name} route={route} stream=true fake_ok={fake_ok}")
 
-    # ---- 1. response.created ----
+    # ---- 1. IMMEDIATELY send response.created (before any provider work) ----
     yield _sse(
         "response.created",
         {
@@ -326,8 +335,21 @@ def responses_sse_stream(
             "output_text": None,
         },
     )
+    _diag_log("SENT response.created (immediate)")
 
-    # ---- 2. output_item.added ----
+    # ---- 2. Send in_progress event ----
+    yield _sse(
+        "response.in_progress",
+        {
+            "type": "response.in_progress",
+            "id": resp_id,
+            "object": "response",
+            "status": "in_progress",
+            "model": model_name,
+        },
+    )
+
+    # ---- 3. output_item.added + content_part.added (early, before answer) ----
     yield _sse(
         "response.output_item.added",
         {
@@ -342,8 +364,6 @@ def responses_sse_stream(
             },
         },
     )
-
-    # ---- 3. content_part.added ----
     yield _sse(
         "response.content_part.added",
         {
@@ -355,34 +375,63 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 4. Get the full response internally (non-streaming, stable) ----
-    inner_request = dict(request)
-    inner_request["stream"] = False
+    # ---- 4. Run router.handle() in a background thread; heartbeat while waiting ----
     text = ""
     reasoning = ""
     usage: dict[str, int] = {}
     failed = False
     fail_msg = ""
     fail_layer = "responses_adapter"
+    result_holder: dict[str, Any] = {}
 
-    try:
-        resp = router.handle(inner_request)
-    except Exception as exc:  # noqa: BLE001
-        fail_layer = "router"
-        fail_msg = f"router error: {type(exc).__name__}"
-        failed = True
-        _diag_log(f"ERROR layer={fail_layer}: {fail_msg}")
+    if fake_ok:
+        # Diagnostic mode: skip all providers, return fixed "ok".
+        text = "ok"
+        _diag_log("FAKE_OK: skipping providers, returning 'ok'")
     else:
-        if getattr(resp, "error", None):
+        inner_request = dict(request)
+        inner_request["stream"] = False
+
+        def _do_handle():
+            try:
+                result_holder["resp"] = router.handle(inner_request)
+            except Exception as exc:  # noqa: BLE001
+                result_holder["exc"] = exc
+
+        worker = threading.Thread(target=_do_handle, daemon=True)
+        worker.start()
+        _diag_log("worker thread started, waiting with heartbeat...")
+
+        # Heartbeat loop: emit SSE comment lines every 1.5s to keep Codex alive.
+        heartbeat_interval = 1.5
+        while worker.is_alive():
+            # A comment line (": keepalive") is valid SSE and ignored by clients
+            # but keeps the TCP connection active so Codex doesn't reconnect.
+            yield ": keepalive\n\n"
+            worker.join(timeout=heartbeat_interval)
+
+        if "exc" in result_holder:
+            fail_layer = "router"
+            fail_msg = f"router error: {type(result_holder['exc']).__name__}"
             failed = True
-            fail_msg = resp.error
-            fail_layer = getattr(resp, "error_kind", "provider_error") or "provider_error"
-            _diag_log(f"ERROR layer={fail_layer}: {str(fail_msg)[:120]}")
+            _diag_log(f"ERROR layer={fail_layer}: {fail_msg}")
         else:
-            text = resp.content or ""
-            reasoning = getattr(resp, "reasoning", "") or ""
-            usage = resp.usage or {}
-            _diag_log(f"OK text_len={len(text)} usage={usage}")
+            resp = result_holder.get("resp")
+            if resp is not None and getattr(resp, "error", None):
+                failed = True
+                fail_msg = resp.error
+                fail_layer = getattr(resp, "error_kind", "provider_error") or "provider_error"
+                _diag_log(f"ERROR layer={fail_layer}: {str(fail_msg)[:120]}")
+            elif resp is not None:
+                text = resp.content or ""
+                reasoning = getattr(resp, "reasoning", "") or ""
+                usage = resp.usage or {}
+                _diag_log(f"OK text_len={len(text)} usage={usage}")
+            else:
+                failed = True
+                fail_msg = "internal: no response from router"
+                fail_layer = "router"
+                _diag_log(f"ERROR layer={fail_layer}: no response")
 
     # ---- 5. error path ----
     if failed:
@@ -404,7 +453,6 @@ def responses_sse_stream(
         return
 
     # ---- 6. output_text.delta (full text, chunked) ----
-    # Each delta event MUST carry "type" per Codex expectations.
     if reasoning:
         yield _sse(
             "response.output_text.delta",
@@ -469,7 +517,7 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 10. response.completed (with output_text at top level) ----
+    # ---- 10. response.completed ----
     yield _sse(
         "response.completed",
         {
