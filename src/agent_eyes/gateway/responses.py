@@ -206,9 +206,37 @@ import os as _os
 
 _resp_logger = _logging.getLogger("agent_eyes.responses")
 _DEBUG = _os.environ.get("AGENT_EYES_DEBUG_RESPONSES", "") == "1"
-# Spec section 6: diagnostic fake-ok mode — skip all providers, return "ok".
-# Used to isolate whether Codex failures are SSE-format issues vs provider-wait.
 _FAKE_OK = _os.environ.get("AGENT_EYES_RESPONSES_FAKE_OK", "") == "1"
+
+# Error log: ALWAYS written (even without DEBUG), so exe users can diagnose
+# response.failed without setting env vars. Only logs errors, never full keys.
+_ERROR_LOG_PATH = None
+
+
+def _error_log_path():
+    global _ERROR_LOG_PATH
+    if _ERROR_LOG_PATH is None:
+        try:
+            from ..config.storage import default_data_dir
+            _ERROR_LOG_PATH = default_data_dir() / "responses_errors.log"
+        except Exception:
+            _ERROR_LOG_PATH = None
+    return _ERROR_LOG_PATH
+
+
+def _log_error(msg: str) -> None:
+    """Always log errors to file (no env var needed). Never logs API keys."""
+    from datetime import datetime
+    line = f"{datetime.now().isoformat(timespec='seconds')} {msg}"
+    _resp_logger.error(line)
+    p = _error_log_path()
+    if p is not None:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
 _DIAG_PATH = None
 
@@ -434,9 +462,10 @@ def responses_sse_stream(
 
         if "exc" in result_holder:
             fail_layer = "router"
-            fail_msg = f"router error: {type(result_holder['exc']).__name__}"
+            fail_msg = f"router error: {type(result_holder['exc']).__name__}: {result_holder['exc']}"
             failed = True
             _diag_log(f"ERROR layer={fail_layer}: {fail_msg}")
+            _log_error(f"ERROR layer={fail_layer}: {str(fail_msg)[:300]}")
         else:
             resp = result_holder.get("resp")
             if resp is not None and getattr(resp, "error", None):
@@ -444,6 +473,7 @@ def responses_sse_stream(
                 fail_msg = resp.error
                 fail_layer = getattr(resp, "error_kind", "provider_error") or "provider_error"
                 _diag_log(f"ERROR layer={fail_layer}: {str(fail_msg)[:120]}")
+                _log_error(f"ERROR layer={fail_layer} msg={str(fail_msg)[:300]}")
             elif resp is not None:
                 text = resp.content or ""
                 reasoning = getattr(resp, "reasoning", "") or ""
@@ -454,18 +484,28 @@ def responses_sse_stream(
                 fail_msg = "internal: no response from router"
                 fail_layer = "router"
                 _diag_log(f"ERROR layer={fail_layer}: no response")
+                _log_error(f"ERROR layer={fail_layer}: no response from router")
 
     # ---- 5. error path ----
     if failed:
+        _failed_resp = _response_obj("failed")
+        _failed_resp["error"] = {
+            "code": fail_layer,
+            "message": str(fail_msg)[:300],
+            "stage": fail_layer,
+        }
         yield _sse(
             "response.failed",
             {
                 "type": "response.failed",
                 "sequence_number": _next_seq(),
-                "response": _response_obj("failed"),
+                "response": _failed_resp,
             },
         )
-        _diag_log("SENT response.failed")
+        _diag_log(
+            f"SENT response.failed | stage={fail_layer} "
+            f"msg={str(fail_msg)[:200]}"
+        )
         if send_done:
             yield "data: [DONE]\n\n"
             _diag_log("SENT [DONE] (error path)")

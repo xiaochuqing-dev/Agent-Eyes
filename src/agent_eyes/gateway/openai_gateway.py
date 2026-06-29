@@ -160,6 +160,23 @@ def create_app() -> FastAPI:
                 err_type="invalid_request_error", status=400,
             )
 
+        # --- Capture the FULL raw Codex request for diagnosis ---
+        import json as _json
+        import os as _os
+        from datetime import datetime as _dt
+        from ..config.storage import default_data_dir as _ddd
+        try:
+            _raw_log = _ddd() / "codex_raw_request.json"
+            _safe_body = _json.dumps(body, ensure_ascii=False, indent=2)
+            # Redact any api_key field
+            if isinstance(body, dict) and "api_key" in body:
+                _safe_body = _safe_body.replace(str(body["api_key"]), "***REDACTED***")
+            _entry = f"=== {_dt.now().isoformat(timespec='seconds')} ===\n{_safe_body}\n\n"
+            with open(_raw_log, "a", encoding="utf-8") as _f:
+                _f.write(_entry)
+        except Exception:
+            pass
+
         from .responses import responses_request_to_chat, shape_responses_non_stream, responses_sse_stream
         from .. import LOCAL_DEFAULT_MODEL
 
