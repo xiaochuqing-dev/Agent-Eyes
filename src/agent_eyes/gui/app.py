@@ -308,6 +308,35 @@ class AgentEyesApp:
         self._labeled_entry(info, "模型(主模型分析):", self.model_main_var, 2, copy=True)
         self._labeled_entry(info, "模型(视觉直返):", self.model_direct_var, 3, copy=True)
 
+        # 接入协议：下拉框选择 Chat Completions / Responses，长条显示完整端点，可复制。
+        ttk.Label(info, text="接入协议:").grid(row=4, column=0, sticky="w", padx=4, pady=3)
+        proto_row = ttk.Frame(info)
+        proto_row.grid(row=4, column=1, columnspan=2, sticky="w", padx=4, pady=3)
+        self._proto_display = {
+            "chat_completions": "Chat Completions (/v1/chat/completions)",
+            "responses": "Responses (/v1/responses，Codex 用)",
+        }
+        self.proto_var = tk.StringVar(value="Chat Completions (/v1/chat/completions)")
+        proto_combo = ttk.Combobox(
+            proto_row, textvariable=self.proto_var, width=30, state="readonly",
+            values=list(self._proto_display.values()),
+        )
+        proto_combo.pack(side="left")
+        self.proto_endpoint_var = tk.StringVar(
+            value=f"{LOCAL_BASE_URL}/chat/completions"
+        )
+        ttk.Entry(proto_row, textvariable=self.proto_endpoint_var, width=38).pack(side="left", padx=6)
+        ttk.Button(proto_row, text="复制", width=6,
+                   command=lambda: self.copy(self.proto_endpoint_var.get())).pack(side="left")
+        # Update the endpoint when the dropdown changes.
+        def _on_proto_change(_evt=None):
+            sel = proto_combo.get()
+            if "Responses" in sel:
+                self.proto_endpoint_var.set(f"{LOCAL_BASE_URL}/responses")
+            else:
+                self.proto_endpoint_var.set(f"{LOCAL_BASE_URL}/chat/completions")
+        proto_combo.bind("<<ComboboxSelected>>", _on_proto_change)
+
         # Current summary
         summ = ttk.LabelFrame(f, text="当前配置概览", padding=10)
         summ.pack(fill="both", expand=True, pady=8)
