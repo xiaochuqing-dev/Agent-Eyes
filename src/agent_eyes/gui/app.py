@@ -302,20 +302,11 @@ class AgentEyesApp:
         self.api_key_var = tk.StringVar(value=LOCAL_DEFAULT_API_KEY)
         self._labeled_entry(info, "Base URL:", self.base_url_var, 0, copy=True)
         self._labeled_entry(info, "API Key:", self.api_key_var, 1, copy=True)
-
-        ttk.Label(info, text="可用模型：", style="H2.TLabel").grid(row=2, column=0, sticky="nw", padx=4, pady=(6, 0))
-        models_block = ttk.Frame(info)
-        models_block.grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=(6, 0))
-        ttk.Label(models_block, text="1. agent-eyes-main-vision", foreground="#135").pack(anchor="w")
-        ttk.Label(models_block, text="   视觉证据交给主模型。适合分析、修复、代码、方案。", style="Muted.TLabel").pack(anchor="w")
-        ttk.Label(models_block, text="2. agent-eyes-vision-direct", foreground="#135").pack(anchor="w", pady=(4, 0))
-        ttk.Label(models_block, text="   视觉模型直接回答。适合 OCR、转写、描述、提取文字。", style="Muted.TLabel").pack(anchor="w")
-
-        copy_row = ttk.Frame(info)
-        copy_row.grid(row=3, column=1, columnspan=2, sticky="w", pady=8)
-        ttk.Button(copy_row, text="复制主模型分析配置", command=lambda: self.copy_model_block(LOCAL_DEFAULT_MODEL)).pack(side="left")
-        ttk.Button(copy_row, text="复制视觉直返配置", command=lambda: self.copy_model_block(LOCAL_VISION_DIRECT_MODEL)).pack(side="left", padx=6)
-        ttk.Button(copy_row, text="复制全部接入信息", command=self.copy_access_block).pack(side="left")
+        # 两个模型名，结构与 Base URL / API Key 一致：左边只读长条，右边复制按钮。
+        self.model_main_var = tk.StringVar(value=LOCAL_DEFAULT_MODEL)
+        self.model_direct_var = tk.StringVar(value=LOCAL_VISION_DIRECT_MODEL)
+        self._labeled_entry(info, "模型(主模型分析):", self.model_main_var, 2, copy=True)
+        self._labeled_entry(info, "模型(视觉直返):", self.model_direct_var, 3, copy=True)
 
         # Current summary
         summ = ttk.LabelFrame(f, text="当前配置概览", padding=10)
