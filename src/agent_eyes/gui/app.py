@@ -318,7 +318,7 @@ class AgentEyesApp:
         }
         self.proto_var = tk.StringVar(value="Chat")
         proto_combo = ttk.Combobox(
-            proto_row, textvariable=self.proto_var, width=12, state="readonly",
+            proto_row, textvariable=self.proto_var, width=9, state="readonly",
             values=list(self._proto_display.values()),
         )
         proto_combo.pack(side="left")
