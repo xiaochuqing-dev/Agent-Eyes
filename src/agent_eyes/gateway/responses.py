@@ -196,10 +196,25 @@ def shape_responses_non_stream(resp, model_name: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Streaming: Router deltas -> Responses-API SSE events
+# Streaming: stable "fetch full response, then wrap into complete SSE lifecycle".
+#
+# Per spec: do NOT rely on live token streaming from the provider for Codex.
+# Instead, get the full non-streaming RoutedResponse first, then emit a
+# guaranteed-complete Responses-API SSE event sequence. This eliminates
+# "stream closed before response.completed" caused by upstream stream hiccups.
 # ---------------------------------------------------------------------------
 def _sse(event_type: str, data: dict[str, Any]) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+import logging as _logging
+
+_resp_logger = _logging.getLogger("agent_eyes.responses")
+
+
+def _log(level: int, msg: str) -> None:
+    """Lightweight logging that never includes API keys."""
+    _resp_logger.log(level, msg)
 
 
 def responses_sse_stream(
@@ -207,11 +222,26 @@ def responses_sse_stream(
     request: dict[str, Any],
     model_name: str,
 ) -> Iterator[str]:
-    """Yield Responses-API style SSE events for a streaming request."""
+    """Yield a complete Responses-API SSE lifecycle for a streaming request.
+
+    Stable strategy (spec section 3): internally call the NON-streaming
+    ``router.handle()`` to get the full answer, then wrap it into a full SSE
+    event sequence. This guarantees response.completed + [DONE] are always sent
+    and the connection never closes prematurely.
+    """
     resp_id = _resp_id()
     msg_id = "msg_" + uuid.uuid4().hex[:24]
 
-    # response.created
+    _log(20, f"[responses] stream=true 收到请求, model={model_name}")
+
+    # Determine route for logging without calling any model.
+    try:
+        route = router.resolve_route(request)
+    except Exception:
+        route = "vision_to_main"
+    _log(20, f"[responses] 路由={route}")
+
+    # ---- 1. response.created (status in_progress) ----
     yield _sse(
         "response.created",
         {
@@ -223,7 +253,8 @@ def responses_sse_stream(
             "output": [],
         },
     )
-    # output_item.added (the assistant message shell)
+
+    # ---- 2. output_item.added ----
     yield _sse(
         "response.output_item.added",
         {
@@ -237,66 +268,109 @@ def responses_sse_stream(
             },
         },
     )
-    # content_part.added
+
+    # ---- 3. content_part.added ----
     yield _sse(
         "response.content_part.added",
         {"item_id": msg_id, "output_index": 0, "content_index": 0,
          "part": {"type": "output_text", "text": ""}},
     )
 
-    last_usage: dict[str, int] | None = None
-    for delta in router.handle_stream(request):
-        if "progress" in delta:
-            yield _sse(
-                "response.output_text.delta",
-                {"item_id": msg_id, "output_index": 0, "content_index": 0,
-                 "delta": delta["progress"] + "\n"},
-            )
-            continue
-        if "error" in delta:
-            # Emit an error event then complete.
-            yield _sse(
-                "response.failed",
-                {"id": resp_id, "object": "response", "model": model_name,
-                 "status": "failed", "error": {"message": delta["error"]}},
-            )
-            yield "data: [DONE]\n\n"
-            return
-        content = delta.get("content")
-        reasoning = delta.get("reasoning")
-        finish = delta.get("finish_reason")
-        usage = delta.get("usage")
-        if usage:
-            last_usage = usage
-        if content:
-            yield _sse(
-                "response.output_text.delta",
-                {"item_id": msg_id, "output_index": 0, "content_index": 0,
-                 "delta": content},
-            )
-        # reasoning is forwarded as text deltas too (Codex shows it inline).
-        if reasoning:
-            yield _sse(
-                "response.output_text.delta",
-                {"item_id": msg_id, "output_index": 0, "content_index": 0,
-                 "delta": reasoning},
-            )
-        if finish:
-            break
+    # ---- 4. Get the full response internally (non-streaming, stable) ----
+    # Force stream=False so the router uses the stable non-streaming path.
+    inner_request = dict(request)
+    inner_request["stream"] = False
+    text = ""
+    reasoning = ""
+    usage: dict[str, int] = {}
+    failed = False
+    fail_msg = ""
+    fail_layer = "responses_adapter"
 
-    # content_part.done / output_item.done / response.completed
+    try:
+        resp = router.handle(inner_request)
+    except Exception as exc:  # noqa: BLE001
+        # router itself blew up — record and fall through to failed event.
+        fail_layer = "router"
+        fail_msg = f"router error: {type(exc).__name__}"
+        failed = True
+        _log(40, f"[responses] router 失败 layer={fail_layer}: {fail_msg}")
+    else:
+        if getattr(resp, "error", None):
+            # Provider/vision/main error surfaced through RoutedResponse.
+            failed = True
+            fail_msg = resp.error
+            fail_layer = getattr(resp, "error_kind", "provider_error") or "provider_error"
+            _log(40, f"[responses] 路由返回错误 layer={fail_layer}: {fail_msg[:120]}")
+        else:
+            text = resp.content or ""
+            reasoning = getattr(resp, "reasoning", "") or ""
+            usage = resp.usage or {}
+            _log(20, f"[responses] 成功, text长度={len(text)}, usage={usage}")
+
+    # ---- 5. error path: response.failed + [DONE] ----
+    if failed:
+        yield _sse(
+            "response.failed",
+            {
+                "id": resp_id,
+                "object": "response",
+                "model": model_name,
+                "status": "failed",
+                "error": {"message": fail_msg, "type": fail_layer},
+                "output": [],
+            },
+        )
+        _log(20, "[responses] 已发送 response.failed")
+        yield "data: [DONE]\n\n"
+        _log(20, "[responses] 已发送 [DONE] (失败路径)")
+        return
+
+    # ---- 6. output_text.delta (emit full text as one or more deltas) ----
+    # Send reasoning first (if any), then the answer text, as deltas.
+    if reasoning:
+        yield _sse(
+            "response.output_text.delta",
+            {"item_id": msg_id, "output_index": 0, "content_index": 0,
+             "delta": reasoning},
+        )
+    if text:
+        # Split very long text into chunks so no single SSE frame is enormous.
+        for i in range(0, len(text), 1000):
+            yield _sse(
+                "response.output_text.delta",
+                {"item_id": msg_id, "output_index": 0, "content_index": 0,
+                 "delta": text[i : i + 1000]},
+            )
+
+    # ---- 7. output_text.done ----
+    yield _sse(
+        "response.output_text.done",
+        {"item_id": msg_id, "output_index": 0, "content_index": 0,
+         "text": text},
+    )
+
+    # ---- 8. content_part.done ----
     yield _sse(
         "response.content_part.done",
         {"item_id": msg_id, "output_index": 0, "content_index": 0,
-         "part": {"type": "output_text", "text": ""}},
+         "part": {"type": "output_text", "text": text}},
     )
+
+    # ---- 9. output_item.done ----
     yield _sse(
         "response.output_item.done",
-        {"output_index": 0, "item": {"type": "message", "id": msg_id,
-         "status": "completed", "role": "assistant",
-         "content": [{"type": "output_text", "text": ""}]}},
+        {"output_index": 0,
+         "item": {
+             "type": "message",
+             "id": msg_id,
+             "status": "completed",
+             "role": "assistant",
+             "content": [{"type": "output_text", "text": text}],
+         }},
     )
-    u = last_usage or {}
+
+    # ---- 10. response.completed ----
     yield _sse(
         "response.completed",
         {
@@ -305,12 +379,24 @@ def responses_sse_stream(
             "created_at": _ts(),
             "model": model_name,
             "status": "completed",
-            "output": [],
+            "output": [
+                {
+                    "type": "message",
+                    "id": msg_id,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                }
+            ],
             "usage": {
-                "input_tokens": int(u.get("prompt_tokens", 0)),
-                "output_tokens": int(u.get("completion_tokens", 0)),
-                "total_tokens": int(u.get("total_tokens", 0)),
+                "input_tokens": int(usage.get("prompt_tokens", 0)),
+                "output_tokens": int(usage.get("completion_tokens", 0)),
+                "total_tokens": int(usage.get("total_tokens", 0)),
             },
         },
     )
+    _log(20, "[responses] 已发送 response.completed")
+
+    # ---- 11. [DONE] ----
     yield "data: [DONE]\n\n"
+    _log(20, "[responses] 已发送 [DONE] (成功路径)")

@@ -221,15 +221,60 @@ def test_health_still_works():
 
 
 def test_responses_stream():
-    print("[11] stream=true 不崩溃，返回 Responses 风格事件")
-    app, vh, mh = _make_app(main_text="stream-text")
+    print("[11] stream=true 返回完整 Responses SSE 生命周期")
+    app, vh, mh = _make_app(main_text="stream-text-here")
     c = TestClient(app)
     r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "go", "stream": True})
     R.check("stream 200", r.status_code == 200, str(r.status_code))
-    R.check("有response.created", "response.created" in r.text)
-    R.check("有delta", "output_text.delta" in r.text)
-    R.check("有response.completed", "response.completed" in r.text)
+    R.check("content-type=text/event-stream", "text/event-stream" in r.headers.get("content-type", ""), r.headers.get("content-type"))
+    events = [line[7:] for line in r.text.split("\n") if line.startswith("event: ")]
+    R.check("有response.created", "response.created" in events)
+    R.check("有output_item.added", "response.output_item.added" in events)
+    R.check("有content_part.added", "response.content_part.added" in events)
+    R.check("有output_text.delta", "response.output_text.delta" in events)
+    R.check("有output_text.done", "response.output_text.done" in events)
+    R.check("有content_part.done", "response.content_part.done" in events)
+    R.check("有output_item.done", "response.output_item.done" in events)
+    R.check("有response.completed", "response.completed" in events)
     R.check("有DONE", "[DONE]" in r.text)
+    # Critical: completed must come BEFORE [DONE], never after.
+    R.check("completed在DONE前", r.text.index("response.completed") < r.text.index("[DONE]"))
+    # Answer text present in the stream.
+    R.check("回答文本在流中", "stream-text-here" in r.text)
+    # No premature close: completed is the last event before [DONE].
+    R.check("completed是最后一个事件", events[-1] == "response.completed", str(events[-1]))
+
+
+def test_responses_stream_error():
+    print("[12] stream=true 失败时不突然断开，发 response.failed + [DONE]")
+    s = Settings()
+    s.vision = ProviderConfig(provider="minimax", api_key="k", base_url="https://x/v1", model="MiniMax-M3", net_mode=NET_DIRECT)
+    s.main = ProviderConfig(provider="deepseek", api_key="sk-secret-key-1234", base_url="https://x", model="deepseek-chat", net_mode=NET_DIRECT)
+    s.vision_level = "standard"
+    s.log_mode = "debug"
+    class FailMain:
+        def __init__(self, *a, **k): pass
+        timeout = 5
+        def forward(self, messages, **kw):
+            raise ProviderError("连接失败: provider down", status=502, kind="provider_error")
+        def forward_stream(self, messages, **kw): yield {"content": "x"}
+    router_mod.make_main_provider = lambda p: FailMain()
+    pipeline_mod.make_vision_provider = lambda p: FailMain()
+    import agent_eyes.gateway.openai_gateway as gw
+    logger = UsageLogger(s, path=Path(__file__).resolve().parent / "_offline_resp_err.jsonl")
+    cost = CostTracker(s)
+    router = Router(s, cost, logger)
+    gw._ctx = type("Ctx", (), {"router": router, "cost": cost, "logger": logger, "settings": s})()
+    app = create_app()
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "go", "stream": True})
+    events = [line[7:] for line in r.text.split("\n") if line.startswith("event: ")]
+    R.check("有response.failed", "response.failed" in events, str(events))
+    R.check("有DONE", "[DONE]" in r.text)
+    R.check("failed在DONE前", r.text.index("response.failed") < r.text.index("[DONE]") if "response.failed" in r.text else False)
+    R.check("无Key泄漏", "sk-secret" not in r.text)
+    p = Path(__file__).resolve().parent / "_offline_resp_err.jsonl"
+    if p.exists(): p.unlink()
 
 
 def main() -> int:
@@ -256,6 +301,8 @@ def main() -> int:
     test_health_still_works()
     print()
     test_responses_stream()
+    print()
+    test_responses_stream_error()
     p = Path(__file__).resolve().parent / "_offline_resp_usage.jsonl"
     if p.exists():
         p.unlink()
