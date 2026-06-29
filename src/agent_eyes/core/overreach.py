@@ -40,6 +40,7 @@ EK_OVERREACH_DETECTED = "overreach_detected"
 EK_EMPTY_VISION_OUTPUT = "empty_vision_output"
 EK_PROVIDER_ERROR = "provider_error"
 EK_PARTIAL_VISUAL_CONTEXT = "partial_visual_context"
+EK_NON_VISUAL_OUTPUT = "non_visual_output"
 EK_UNKNOWN_ERROR = "unknown_error"
 
 # warning_kind values (non-fatal)
@@ -47,6 +48,8 @@ WK_NONE = "none"
 WK_PARTIAL_VISUAL_CONTEXT = "partial_visual_context"
 WK_OVERREACH_CLEANED = "overreach_cleaned"
 WK_TRUNCATED_BUT_RECOVERED = "truncated_but_recovered"
+WK_NON_JSON_FALLBACK = "non_json_fallback"
+WK_SCHEMA_REPAIRED = "schema_repaired"
 
 # Fields that are pure objective visual evidence — always kept, even if some
 # smell like "建议/修复" because they may be quoting image text.
@@ -231,6 +234,64 @@ def _partial_from_truncated(json_substr: str) -> dict[str, Any] | None:
     return recovered if found_any else None
 
 
+# Phrases that mark text as a refusal / API error / non-visual filler rather
+# than a usable visual description. Used to decide between non_json_fallback
+# (wrap the text) and non_visual_output (refuse it).
+_NON_VISUAL_MARKERS = [
+    "抱歉", "无法处理", "无法识别", "我不能", "我无法",
+    "api error", "api_error", "invalid request", "bad request",
+    "network timeout", "timeout", "rate limit", "unauthorized",
+    "internal error", "service unavailable", "forbidden",
+]
+_NON_VISUAL_RE = re.compile("|".join(_NON_VISUAL_MARKERS), re.IGNORECASE)
+
+
+def _classify_non_json_text(text: str) -> str:
+    """Classify a non-JSON output string.
+
+    Returns one of:
+      - ``useful``   : looks like a real visual description → wrap as partial
+      - ``useless``  : looks like a refusal / API error / filler → refuse
+      - ``empty``    : whitespace only (already handled upstream, defensive)
+    """
+    t = (text or "").strip()
+    if not t:
+        return "empty"
+    # Refusal / API-error / network-error style content is NOT visual evidence.
+    if _NON_VISUAL_RE.search(t):
+        return "useless"
+    # A real description tends to have a reasonable length and mention visual
+    # cues (界面/图/显示/看到/内容/按钮/页面/表格/截图 ...). Short gibberish is useless.
+    has_visual_cue = any(
+        w in t
+        for w in ("图", "界面", "显示", "看到", "内容", "按钮", "页面", "表格",
+                  "截图", "窗口", "菜单", "图标", "界面", "配置", "界面", "screen",
+                  "image", "shows", "display", "window", "button", "menu")
+    )
+    if len(t) >= 8 and has_visual_cue:
+        return "useful"
+    # Long prose without an explicit cue but clearly a sentence (has a period /
+    # comma / Chinese punctuation) is still more useful than an error string.
+    if len(t) >= 12 and any(p in t for p in "。，,.；;"):
+        return "useful"
+    return "useless"
+
+
+def _wrap_non_json_as_partial(text: str) -> dict[str, Any] | None:
+    """Wrap a free-form visual description into a partial packet shape.
+
+    The raw text goes into visual_summary; everything else is empty arrays.
+    uncertain_parts notes that this came from non-structured fallback.
+    """
+    t = (text or "").strip()
+    if not t:
+        return None
+    packet: dict[str, Any] = {f: ([] if f != "visual_summary" else "") for f in ALL_PACKET_FIELDS}
+    packet["visual_summary"] = t[:500]  # bound it; don't inject unbounded text
+    packet["uncertain_parts"] = ["视觉模型未按 JSON 格式输出，当前内容来自非结构化文本兜底。"]
+    return packet
+
+
 # ---------------------------------------------------------------------------
 # Overreach inspection (spec fix section 5)
 # ---------------------------------------------------------------------------
@@ -292,6 +353,30 @@ def inspect(raw_text: str) -> ParseResult:
     json_substr, _start, _end = _find_first_json_object(cleaned_text)
 
     if json_substr is None:
+        # No JSON object at all. The text might still be a usable visual
+        # description (spec fix cat.5) or a refusal/error (cat.6).
+        kind = _classify_non_json_text(cleaned_text)
+        if kind == "useful":
+            fb_packet = _wrap_non_json_as_partial(cleaned_text)
+            if fb_packet is not None and _has_required_shape(fb_packet):
+                return ParseResult(
+                    packet=fb_packet,
+                    error_kind=EK_PARTIAL_VISUAL_CONTEXT,
+                    warning_kind=WK_NON_JSON_FALLBACK,
+                    message="视觉模型未按 JSON 格式输出，当前内容来自非结构化文本兜底。",
+                    partial=True,
+                    parse_error_detail="non_json_fallback",
+                    had_codeblock=had_codeblock,
+                )
+        if kind == "useless":
+            return ParseResult(
+                packet=None,
+                error_kind=EK_NON_VISUAL_OUTPUT,
+                warning_kind=WK_NONE,
+                message="视觉模型输出为拒绝、报错或无意义文本，不可作为视觉上下文。",
+                parse_error_detail="non_visual_output",
+                had_codeblock=had_codeblock,
+            )
         return ParseResult(
             packet=None,
             error_kind=EK_JSON_PARSE_FAILED,
@@ -366,6 +451,32 @@ def inspect(raw_text: str) -> ParseResult:
             warning_kind=WK_NONE,
             message="视觉模型输出被截断，无法解析。",
             parse_error_detail=parse_detail or "truncated_json",
+            had_codeblock=had_codeblock,
+        )
+
+    # No JSON found at all (or unparseable). Decide whether the raw text is a
+    # usable visual description (wrap as partial, spec fix cat.5) or a
+    # refusal/error (refuse, spec fix cat.6).
+    kind = _classify_non_json_text(cleaned_text)
+    if kind == "useful":
+        fb_packet = _wrap_non_json_as_partial(cleaned_text)
+        if fb_packet is not None and _has_required_shape(fb_packet):
+            return ParseResult(
+                packet=fb_packet,
+                error_kind=EK_PARTIAL_VISUAL_CONTEXT,
+                warning_kind=WK_NON_JSON_FALLBACK,
+                message="视觉模型未按 JSON 格式输出，当前内容来自非结构化文本兜底。",
+                partial=True,
+                parse_error_detail=parse_detail or "non_json_fallback",
+                had_codeblock=had_codeblock,
+            )
+    if kind == "useless":
+        return ParseResult(
+            packet=None,
+            error_kind=EK_NON_VISUAL_OUTPUT,
+            warning_kind=WK_NONE,
+            message="视觉模型输出为拒绝、报错或无意义文本，不可作为视觉上下文。",
+            parse_error_detail="non_visual_output",
             had_codeblock=had_codeblock,
         )
     return ParseResult(
