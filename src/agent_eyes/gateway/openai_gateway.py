@@ -168,8 +168,10 @@ def create_app() -> FastAPI:
         stream = bool(chat_body.get("stream", False))
 
         if stream:
+            # Pass the raw Codex body + headers for diagnostic logging.
+            raw_headers = {k: v for k, v in request.headers.items()}
             return StreamingResponse(
-                responses_sse_stream(ctx.router, chat_body, model_name),
+                responses_sse_stream(ctx.router, chat_body, model_name, raw_body=body, raw_headers=raw_headers),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",

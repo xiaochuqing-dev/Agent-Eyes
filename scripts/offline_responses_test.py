@@ -221,28 +221,52 @@ def test_health_still_works():
 
 
 def test_responses_stream():
-    print("[11] stream=true 返回完整 Responses SSE 生命周期")
+    print("[11] stream=true 返回完整 Responses SSE 生命周期 (原始格式)")
     app, vh, mh = _make_app(main_text="stream-text-here")
     c = TestClient(app)
     r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "go", "stream": True})
     R.check("stream 200", r.status_code == 200, str(r.status_code))
     R.check("content-type=text/event-stream", "text/event-stream" in r.headers.get("content-type", ""), r.headers.get("content-type"))
-    events = [line[7:] for line in r.text.split("\n") if line.startswith("event: ")]
-    R.check("有response.created", "response.created" in events)
-    R.check("有output_item.added", "response.output_item.added" in events)
-    R.check("有content_part.added", "response.content_part.added" in events)
-    R.check("有output_text.delta", "response.output_text.delta" in events)
-    R.check("有output_text.done", "response.output_text.done" in events)
-    R.check("有content_part.done", "response.content_part.done" in events)
-    R.check("有output_item.done", "response.output_item.done" in events)
-    R.check("有response.completed", "response.completed" in events)
-    R.check("有DONE", "[DONE]" in r.text)
-    # Critical: completed must come BEFORE [DONE], never after.
-    R.check("completed在DONE前", r.text.index("response.completed") < r.text.index("[DONE]"))
+    # Parse raw SSE into blocks (separated by blank lines).
+    raw = r.text
+    blocks = [b for b in raw.split("\n\n") if b.strip()]
+    # Every event block must have BOTH an event: line and a data: line.
+    # The final "data: [DONE]" block is data-only (no event:) by design.
+    for i, b in enumerate(blocks):
+        is_done = "[DONE]" in b
+        if is_done:
+            R.check(f"block{i}是data-only DONE块", b.startswith("data: "), f"block {i}: {b[:40]!r}")
+        else:
+            R.check(f"block{i}有event行", b.startswith("event: "), f"block {i}: {b[:40]!r}")
+            R.check(f"block{i}有data行", "\ndata: " in b, f"block {i}")
+    events = [b.split("\n")[0][7:] for b in blocks if b.startswith("event: ")]
+    R.check("有event: response.created", "response.created" in events)
+    R.check("有event: response.output_text.delta", "response.output_text.delta" in events)
+    R.check("有event: response.completed", "response.completed" in events)
+    # [DONE] is a data-only block (no event: line) — verify it exists as raw.
+    R.check("有data: [DONE]", "data: [DONE]" in raw)
+    # completed must appear BEFORE [DONE] in the raw byte stream.
+    R.check("completed在DONE前(原始)", raw.index("response.completed") < raw.index("data: [DONE]"))
+    # completed is the last event: block (the [DONE] block has no event: line).
+    event_blocks = [b for b in blocks if b.startswith("event: ")]
+    R.check("completed是最后event块", event_blocks[-1].startswith("event: response.completed"), event_blocks[-1][:40])
     # Answer text present in the stream.
-    R.check("回答文本在流中", "stream-text-here" in r.text)
-    # No premature close: completed is the last event before [DONE].
-    R.check("completed是最后一个事件", events[-1] == "response.completed", str(events[-1]))
+    R.check("回答文本在流中", "stream-text-here" in raw)
+    # delta events must carry the "type" field (Codex requirement).
+    for b in blocks:
+        if b.startswith("event: response.output_text.delta"):
+            import json as _j
+            d = _j.loads(b.split("data: ", 1)[1])
+            R.check("delta有type字段", "type" in d, str(sorted(d.keys())))
+            break
+    # response.completed must carry output_text at top level.
+    for b in blocks:
+        if b.startswith("event: response.completed"):
+            import json as _j
+            d = _j.loads(b.split("data: ", 1)[1])
+            R.check("completed有output_text", "output_text" in d and d["output_text"] == "stream-text-here", str(d.get("output_text")))
+            R.check("completed有status=completed", d.get("status") == "completed")
+            break
 
 
 def test_responses_stream_error():

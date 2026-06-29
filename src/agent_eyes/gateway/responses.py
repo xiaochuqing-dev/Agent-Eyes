@@ -196,52 +196,124 @@ def shape_responses_non_stream(resp, model_name: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Streaming: stable "fetch full response, then wrap into complete SSE lifecycle".
-#
-# Per spec: do NOT rely on live token streaming from the provider for Codex.
-# Instead, get the full non-streaming RoutedResponse first, then emit a
-# guaranteed-complete Responses-API SSE event sequence. This eliminates
-# "stream closed before response.completed" caused by upstream stream hiccups.
+# Diagnostic logging (spec section 1 / 2): AGENT_EYES_DEBUG_RESPONSES=1 enables
+# safe, redacted logging of Codex requests + the exact SSE event sequence sent.
 # ---------------------------------------------------------------------------
-def _sse(event_type: str, data: dict[str, Any]) -> str:
-    return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
 import logging as _logging
+import os as _os
 
 _resp_logger = _logging.getLogger("agent_eyes.responses")
+_DEBUG = _os.environ.get("AGENT_EYES_DEBUG_RESPONSES", "") == "1"
+
+_DIAG_PATH = None
 
 
-def _log(level: int, msg: str) -> None:
-    """Lightweight logging that never includes API keys."""
-    _resp_logger.log(level, msg)
+def _diag_path():
+    """Lazy path for the responses debug log under the .agent-eyes data dir."""
+    global _DIAG_PATH
+    if _DIAG_PATH is None:
+        try:
+            from ..config.storage import default_data_dir
+            _DIAG_PATH = default_data_dir() / "responses_debug.log"
+        except Exception:
+            _DIAG_PATH = None
+    return _DIAG_PATH
+
+
+def _diag_log(msg: str) -> None:
+    """Write a diagnostic line to the responses debug log (always, when DEBUG=1)."""
+    if not _DEBUG:
+        return
+    from datetime import datetime
+    line = f"{datetime.now().isoformat(timespec='seconds')} {msg}"
+    _resp_logger.info(line)
+    p = _diag_path()
+    if p is not None:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def _summarize_request(body: dict[str, Any], headers: dict[str, str]) -> str:
+    """Build a safe, redacted summary of a Codex Responses request."""
+    def has(key):
+        return "yes" if body.get(key) is not None else "no"
+
+    # input type
+    inp = body.get("input")
+    if isinstance(inp, str):
+        inp_type = f"string(len={len(inp)})"
+    elif isinstance(inp, list):
+        inp_type = f"array(len={len(inp)})"
+    else:
+        inp_type = str(type(inp).__name__)
+
+    # redact Authorization / API key from headers
+    safe_headers = {}
+    for k, v in (headers or {}).items():
+        kl = k.lower()
+        if kl in ("authorization", "api-key", "x-api-key") or "key" in kl:
+            safe_headers[k] = "***redacted***"
+        else:
+            safe_headers[k] = v
+
+    # Codex extra fields (spec section 5) — log presence, ignore safely.
+    extra_fields = [
+        "tools", "tool_choice", "parallel_tool_calls", "reasoning", "store",
+        "include", "previous_response_id", "metadata", "text",
+    ]
+    present_extra = [f for f in extra_fields if body.get(f) is not None]
+
+    return (
+        f"REQ method=POST path=/v1/responses stream={has('stream')} "
+        f"model={body.get('model')} input_type={inp_type} "
+        f"instructions={has('instructions')} max_output_tokens={body.get('max_output_tokens')} "
+        f"extra_fields_present={present_extra} headers={safe_headers}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Streaming: stable "fetch full response, then wrap into complete SSE lifecycle".
+# ---------------------------------------------------------------------------
+def _sse(event_type: str, data: dict[str, Any]) -> str:
+    """Format one SSE event block: event: line + data: line + blank line."""
+    raw = f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+    if _DEBUG:
+        _diag_log(f"SSE event={event_type} keys={sorted(data.keys())}")
+    return raw
 
 
 def responses_sse_stream(
     router,
     request: dict[str, Any],
     model_name: str,
+    raw_body: dict[str, Any] | None = None,
+    raw_headers: dict[str, str] | None = None,
 ) -> Iterator[str]:
     """Yield a complete Responses-API SSE lifecycle for a streaming request.
 
     Stable strategy (spec section 3): internally call the NON-streaming
-    ``router.handle()`` to get the full answer, then wrap it into a full SSE
-    event sequence. This guarantees response.completed + [DONE] are always sent
-    and the connection never closes prematurely.
+    ``router.handle()`` to get the full answer, then emit a guaranteed-complete
+    Responses-API SSE event sequence with all fields Codex expects.
     """
     resp_id = _resp_id()
     msg_id = "msg_" + uuid.uuid4().hex[:24]
 
-    _log(20, f"[responses] stream=true 收到请求, model={model_name}")
+    # ---- Diagnostic: log the real Codex request summary ----
+    if raw_body is not None:
+        _diag_log(_summarize_request(raw_body, raw_headers or {}))
 
-    # Determine route for logging without calling any model.
+    # Determine route for logging.
     try:
         route = router.resolve_route(request)
     except Exception:
         route = "vision_to_main"
-    _log(20, f"[responses] 路由={route}")
+    _diag_log(f"STREAM model={model_name} route={route} stream=true")
 
-    # ---- 1. response.created (status in_progress) ----
+    # ---- 1. response.created ----
     yield _sse(
         "response.created",
         {
@@ -251,6 +323,7 @@ def responses_sse_stream(
             "model": model_name,
             "status": "in_progress",
             "output": [],
+            "output_text": None,
         },
     )
 
@@ -258,6 +331,7 @@ def responses_sse_stream(
     yield _sse(
         "response.output_item.added",
         {
+            "type": "response.output_item.added",
             "output_index": 0,
             "item": {
                 "type": "message",
@@ -272,12 +346,16 @@ def responses_sse_stream(
     # ---- 3. content_part.added ----
     yield _sse(
         "response.content_part.added",
-        {"item_id": msg_id, "output_index": 0, "content_index": 0,
-         "part": {"type": "output_text", "text": ""}},
+        {
+            "type": "response.content_part.added",
+            "item_id": msg_id,
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": ""},
+        },
     )
 
     # ---- 4. Get the full response internally (non-streaming, stable) ----
-    # Force stream=False so the router uses the stable non-streaming path.
     inner_request = dict(request)
     inner_request["stream"] = False
     text = ""
@@ -290,25 +368,23 @@ def responses_sse_stream(
     try:
         resp = router.handle(inner_request)
     except Exception as exc:  # noqa: BLE001
-        # router itself blew up — record and fall through to failed event.
         fail_layer = "router"
         fail_msg = f"router error: {type(exc).__name__}"
         failed = True
-        _log(40, f"[responses] router 失败 layer={fail_layer}: {fail_msg}")
+        _diag_log(f"ERROR layer={fail_layer}: {fail_msg}")
     else:
         if getattr(resp, "error", None):
-            # Provider/vision/main error surfaced through RoutedResponse.
             failed = True
             fail_msg = resp.error
             fail_layer = getattr(resp, "error_kind", "provider_error") or "provider_error"
-            _log(40, f"[responses] 路由返回错误 layer={fail_layer}: {fail_msg[:120]}")
+            _diag_log(f"ERROR layer={fail_layer}: {str(fail_msg)[:120]}")
         else:
             text = resp.content or ""
             reasoning = getattr(resp, "reasoning", "") or ""
             usage = resp.usage or {}
-            _log(20, f"[responses] 成功, text长度={len(text)}, usage={usage}")
+            _diag_log(f"OK text_len={len(text)} usage={usage}")
 
-    # ---- 5. error path: response.failed + [DONE] ----
+    # ---- 5. error path ----
     if failed:
         yield _sse(
             "response.failed",
@@ -319,58 +395,81 @@ def responses_sse_stream(
                 "status": "failed",
                 "error": {"message": fail_msg, "type": fail_layer},
                 "output": [],
+                "output_text": None,
             },
         )
-        _log(20, "[responses] 已发送 response.failed")
+        _diag_log("SENT response.failed")
         yield "data: [DONE]\n\n"
-        _log(20, "[responses] 已发送 [DONE] (失败路径)")
+        _diag_log("SENT [DONE] (error path)")
         return
 
-    # ---- 6. output_text.delta (emit full text as one or more deltas) ----
-    # Send reasoning first (if any), then the answer text, as deltas.
+    # ---- 6. output_text.delta (full text, chunked) ----
+    # Each delta event MUST carry "type" per Codex expectations.
     if reasoning:
         yield _sse(
             "response.output_text.delta",
-            {"item_id": msg_id, "output_index": 0, "content_index": 0,
-             "delta": reasoning},
+            {
+                "type": "response.output_text.delta",
+                "item_id": msg_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": reasoning,
+            },
         )
     if text:
-        # Split very long text into chunks so no single SSE frame is enormous.
         for i in range(0, len(text), 1000):
             yield _sse(
                 "response.output_text.delta",
-                {"item_id": msg_id, "output_index": 0, "content_index": 0,
-                 "delta": text[i : i + 1000]},
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": text[i : i + 1000],
+                },
             )
 
     # ---- 7. output_text.done ----
     yield _sse(
         "response.output_text.done",
-        {"item_id": msg_id, "output_index": 0, "content_index": 0,
-         "text": text},
+        {
+            "type": "response.output_text.done",
+            "item_id": msg_id,
+            "output_index": 0,
+            "content_index": 0,
+            "text": text,
+        },
     )
 
     # ---- 8. content_part.done ----
     yield _sse(
         "response.content_part.done",
-        {"item_id": msg_id, "output_index": 0, "content_index": 0,
-         "part": {"type": "output_text", "text": text}},
+        {
+            "type": "response.content_part.done",
+            "item_id": msg_id,
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": text},
+        },
     )
 
     # ---- 9. output_item.done ----
     yield _sse(
         "response.output_item.done",
-        {"output_index": 0,
-         "item": {
-             "type": "message",
-             "id": msg_id,
-             "status": "completed",
-             "role": "assistant",
-             "content": [{"type": "output_text", "text": text}],
-         }},
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": msg_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        },
     )
 
-    # ---- 10. response.completed ----
+    # ---- 10. response.completed (with output_text at top level) ----
     yield _sse(
         "response.completed",
         {
@@ -388,6 +487,7 @@ def responses_sse_stream(
                     "content": [{"type": "output_text", "text": text}],
                 }
             ],
+            "output_text": text,
             "usage": {
                 "input_tokens": int(usage.get("prompt_tokens", 0)),
                 "output_tokens": int(usage.get("completion_tokens", 0)),
@@ -395,8 +495,8 @@ def responses_sse_stream(
             },
         },
     )
-    _log(20, "[responses] 已发送 response.completed")
+    _diag_log("SENT response.completed")
 
     # ---- 11. [DONE] ----
     yield "data: [DONE]\n\n"
-    _log(20, "[responses] 已发送 [DONE] (成功路径)")
+    _diag_log("SENT [DONE] (success path)")
