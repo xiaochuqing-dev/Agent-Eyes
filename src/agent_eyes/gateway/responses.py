@@ -123,6 +123,11 @@ def _input_item_to_message(item: Any) -> dict[str, Any] | None:
         return None
 
     role = str(item.get("role") or "user")
+    # Codex/OpenAI Responses API uses "developer" role, but DeepSeek/GLM and
+    # most OpenAI-compatible providers only accept system/user/assistant/tool.
+    # Map "developer" -> "system" (they serve the same purpose).
+    if role == "developer":
+        role = "system"
     content = item.get("content")
 
     # content can be a plain string.
