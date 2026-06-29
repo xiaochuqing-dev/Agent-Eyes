@@ -230,25 +230,31 @@ def frozen_safe_log_config() -> dict:
     ``()`` callable form (e.g. ``uvicorn.logging.DefaultFormatter``). Under
     PyInstaller, ``logging.config.dictConfig`` can fail to instantiate those
     callables and raise ``ValueError: Unable to configure formatter 'default'``,
-    which prevents the gateway from starting. We rebuild the same config using
-    the standard ``class`` form + a plain ``logging.Formatter`` so it resolves
-    without touching uvicorn's formatter classes.
+    which prevents the gateway from starting.
+
+    We rebuild the config using the standard ``class`` form + a plain
+    ``logging.Formatter``. CRITICALLY, we do NOT register a ``uvicorn.access``
+    logger with a custom formatter — uvicorn's access log uses
+    ``%(client_addr)s`` / ``%(request_line)s`` / ``%(status_code)s`` which only
+    ``uvicorn.logging.AccessFormatter`` injects. A plain ``logging.Formatter``
+    lacks those fields → ``KeyError: 'client_addr'`` → the exception propagates
+    into the HTTP send path and can abort an in-flight SSE stream (the Codex
+    "stream closed before response.completed" bug). Instead, access logging is
+    disabled entirely via ``access_log=False`` on the uvicorn Config/run call.
     """
     return {
         "version": 1,
         "disable_existing_loggers": False,
         "formatters": {
             "default": {"class": "logging.Formatter", "format": "%(levelname)s: %(message)s"},
-            "access": {"class": "logging.Formatter", "format": "%(levelname)s: %(client_addr)s - \"%(request_line)s\" %(status_code)s"},
         },
         "handlers": {
             "default": {"class": "logging.StreamHandler", "formatter": "default", "stream": "ext://sys.stderr"},
-            "access": {"class": "logging.StreamHandler", "formatter": "access", "stream": "ext://sys.stdout"},
         },
         "loggers": {
-            "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
-            "uvicorn.access": {"handlers": ["access"], "level": "INFO", "propagate": False},
-            "uvicorn.error": {"level": "INFO"},
+            "uvicorn": {"handlers": ["default"], "level": "WARNING", "propagate": False},
+            "uvicorn.error": {"handlers": ["default"], "level": "WARNING", "propagate": False},
+            # No uvicorn.access logger — access_log=False disables it entirely.
         },
     }
 
@@ -257,4 +263,9 @@ def run(host: str = "127.0.0.1", port: int = 8866) -> None:
     """Run the gateway with uvicorn (used by CLI `serve` and GUI start)."""
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port, log_level="info", log_config=frozen_safe_log_config())
+    # access_log=False: prevents KeyError 'client_addr' from uvicorn's access
+    # formatter (which needs AccessFormatter, not our plain logging.Formatter).
+    uvicorn.run(
+        app, host=host, port=port, log_level="warning",
+        log_config=frozen_safe_log_config(), access_log=False,
+    )

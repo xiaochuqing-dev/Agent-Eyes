@@ -892,6 +892,7 @@ class AgentEyesApp:
             config = uvicorn.Config(
                 app, host=host, port=port, log_level="warning",
                 log_config=frozen_safe_log_config(),
+                access_log=False,  # prevent KeyError 'client_addr' in access formatter
             )
             server = uvicorn.Server(config)
             # Prevent uvicorn from swallowing our window-close / Ctrl-C handling.
