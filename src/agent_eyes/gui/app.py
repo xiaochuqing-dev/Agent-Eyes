@@ -1084,12 +1084,25 @@ class AgentEyesApp:
             return ("视觉模型", False, "视觉模型未配置完整 (需要 api_key + base_url + model)。")
         binding = get_binding(s.vision_level)
         prov = make_vision_provider(s.vision)
-        prov.timeout = min(s.vision_timeout, 15.0)
+        # Use the configured vision timeout directly (MiniMax image calls take
+        # 10-30s; the old min(_,15s) cap caused false ReadTimeout on slow but
+        # healthy responses). Cap at 60s only as a safety net.
+        prov.timeout = min(max(s.vision_timeout, 30.0), 60.0)
         try:
-            res = prov.complete(
-                [{"role": "user", "content": "ping"}], max_tokens=8, temperature=0.0
+            # A 1x1 PNG is the smallest real image; vision models respond to an
+            # image far more reliably/quickly than a bare "ping" text, and this
+            # actually exercises the image path the user will use.
+            import base64
+            _tiny_png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
             )
-            return ("视觉模型", True, f"连接成功，返回 {res.completion_tokens} tokens (强度={binding.level}, detail={binding.provider_detail})。")
+            from ..utils.image import ImageRef
+            ref = ImageRef(source_repr="1x1", mime="image/png", data=_tiny_png)
+            msgs = prov.build_vision_messages(
+                "你是一个测试探针。", "测试", [ref], binding
+            )
+            res = prov.complete(msgs, max_tokens=16, temperature=0.0)
+            return ("视觉模型", True, f"连接成功，返回 {res.completion_tokens} tokens (精度={binding.level}, detail={binding.provider_detail})。")
         except ProviderError as exc:
             return ("视觉模型", False, self._clean_test_error(exc))
         except Exception as exc:  # noqa: BLE001
@@ -1103,11 +1116,12 @@ class AgentEyesApp:
         if not s.main.is_configured():
             return ("主模型", False, "主模型未配置完整 (需要 api_key + base_url + model)。")
         prov = make_main_provider(s.main)
-        prov.timeout = min(s.main_timeout, 20.0)
+        # Use configured timeout directly; cap at 60s safety net.
+        prov.timeout = min(max(s.main_timeout, 30.0), 60.0)
         try:
             res = prov.forward(
                 [{"role": "user", "content": "请回复 ok"}],
-                max_tokens=16, temperature=0.0,
+                max_tokens=64, temperature=0.0,
             )
             snippet = (res.content or "").strip()[:40]
             return ("主模型", True, f"连接成功，返回: {snippet!r}")
