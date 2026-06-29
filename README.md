@@ -209,6 +209,20 @@ Model:    agent-eyes-main-vision
 2. 在客户端的"自定义模型 / 自定义 Provider / OpenAI-compatible"配置里填入上面的 Base URL / API Key / Model。
 3. 照常发文字、发图片、发图文请求。纯文字透明转发；图文自动走视觉预处理。
 
+### Codex 接入说明（V1.1）
+
+Codex 桌面版 / Codex CLI 调用自定义模型时使用 **Responses API**（`POST /v1/responses`），而非 Chat Completions。Agent Eyes V1.1 已新增 `/v1/responses` 兼容层，Codex 可像 ZCode 一样接入：
+
+```
+Base URL: http://127.0.0.1:8866/v1
+API Key:  agent-eyes-local
+Model:    agent-eyes-main-vision   或   agent-eyes-vision-direct
+```
+
+- 非流式与流式（`stream=true`）均支持，返回 Responses API 风格事件。
+- 纯文本与图文请求均走与 `/v1/chat/completions` 相同的双路由（main / direct）。
+- `/v1/chat/completions`、`/v1/models`、`/v1/health` 不受影响，ZCode 等现有客户端接入方式不变。
+
 ## 11. Provider 配置说明
 
 ### 视觉 Provider

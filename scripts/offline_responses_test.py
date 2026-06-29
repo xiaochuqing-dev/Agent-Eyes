@@ -1,0 +1,266 @@
+"""Offline tests for the /v1/responses (Codex) compatibility layer.
+
+Runs WITHOUT any network / real model. Uses fake recording providers to verify
+the Responses-API route converts requests correctly, routes by model name, and
+shapes responses in a Codex-readable form — without breaking chat/completions.
+
+Run:
+    python scripts/offline_responses_test.py
+or via scripts/run-offline-vision-tests.bat (runs all offline suites).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+_SRC = _ROOT / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from agent_eyes.config.settings import Settings, ProviderConfig, NET_DIRECT  # noqa: E402
+from agent_eyes.core.router import Router  # noqa: E402
+from agent_eyes.logs.usage_logger import UsageLogger  # noqa: E402
+from agent_eyes.core.cost import CostTracker  # noqa: E402
+from agent_eyes.providers.base import ProviderCallResult, ProviderError  # noqa: E402
+from agent_eyes.gateway.openai_gateway import create_app  # noqa: E402
+import agent_eyes.core.router as router_mod  # noqa: E402
+import agent_eyes.core.vision_pipeline as pipeline_mod  # noqa: E402
+
+
+class Reporter:
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+        self.failures: list[str] = []
+
+    def check(self, name: str, cond: bool, detail: str = "") -> None:
+        if cond:
+            self.passed += 1
+            print(f"  [PASS] {name}")
+        else:
+            self.failed += 1
+            self.failures.append(name + (f" — {detail}" if detail else ""))
+            print(f"  [FAIL] {name} — {detail}")
+
+    def summary(self) -> int:
+        total = self.passed + self.failed
+        print()
+        print("=" * 60)
+        print(f"  通过 {self.passed}/{total}  失败 {self.failed}/{total}")
+        if self.failures:
+            print("  失败项:")
+            for f in self.failures:
+                print(f"    - {f}")
+        print("=" * 60)
+        return 0 if self.failed == 0 else 1
+
+
+R = Reporter()
+
+
+class RecVision:
+    """Records calls; returns a plain-text answer (direct) or JSON (context)."""
+    def __init__(self, prov_cfg, *, response_text="direct answer"):
+        self.response_text = response_text
+        self.called = 0
+        self.last_messages = None
+    timeout = 5
+    def generate_context(self, system_prompt, user_text, images, binding):
+        self.called += 1
+        return ProviderCallResult(content=self.response_text, usage={"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}, finish_reason="stop")
+    def build_vision_messages(self, system_prompt, user_text, images, binding):
+        return [{"role":"system","content":system_prompt},{"role":"user","content":user_text}]
+    def stream(self, messages, **kw):
+        self.called += 1
+        yield {"content": self.response_text}
+        yield {"finish_reason": "stop", "usage": {"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+
+
+class RecMain:
+    def __init__(self, prov_cfg, *, response_text="main answer"):
+        self.response_text = response_text
+        self.called = 0
+    timeout = 5
+    def forward(self, messages, **kw):
+        self.called += 1
+        return ProviderCallResult(content=self.response_text, reasoning="rt", usage={"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}, finish_reason="stop")
+    def forward_stream(self, messages, **kw):
+        self.called += 1
+        yield {"content": self.response_text}
+        yield {"finish_reason": "stop", "usage": {"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}
+
+
+def _make_app(vision_text="direct answer", main_text="main answer"):
+    s = Settings()
+    s.vision = ProviderConfig(provider="minimax", api_key="k", base_url="https://x/v1", model="MiniMax-M3", net_mode=NET_DIRECT)
+    s.main = ProviderConfig(provider="deepseek", api_key="k", base_url="https://x", model="deepseek-chat", net_mode=NET_DIRECT)
+    s.vision_level = "standard"
+    s.log_mode = "debug"
+    vh, mh = {}, {}
+    def mkv(p): vh["p"] = RecVision(p, response_text=vision_text); return vh["p"]
+    def mkm(p): mh["p"] = RecMain(p, response_text=main_text); return mh["p"]
+    router_mod.make_vision_provider = mkv
+    pipeline_mod.make_vision_provider = mkv
+    router_mod.make_main_provider = mkm
+    logger = UsageLogger(s, path=Path(__file__).resolve().parent / "_offline_resp_usage.jsonl")
+    cost = CostTracker(s)
+    router = Router(s, cost, logger)
+    # wire the router into the gateway's app context
+    import agent_eyes.gateway.openai_gateway as gw
+    gw._ctx = type("Ctx", (), {"router": router, "cost": cost, "logger": logger, "settings": s})()
+    app = create_app()
+    return app, vh, mh
+
+
+def _vcall(vh):
+    p = vh.get("p")
+    return p.called if p else 0
+
+
+def _mcall(mh):
+    p = mh.get("p")
+    return p.called if p else 0
+
+
+# ---------------------------------------------------------------------------
+def test_responses_not_404():
+    print("[1] /v1/responses 存在，不返回 404")
+    app, vh, mh = _make_app()
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "hi"})
+    R.check("非404", r.status_code != 404, str(r.status_code))
+    R.check("返回200", r.status_code == 200, str(r.status_code))
+
+
+def test_responses_text_nonstream():
+    print("[2] 纯文本非流式可用")
+    app, vh, mh = _make_app(main_text="hello from main")
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "say hi"})
+    j = r.json()
+    R.check("status=completed", j.get("status") == "completed")
+    R.check("有output", bool(j.get("output")))
+    text = j["output"][0]["content"][0]["text"] if j.get("output") else ""
+    R.check("返回主模型文本", "main" in text, text)
+    R.check("usage有值", j.get("usage", {}).get("total_tokens", 0) > 0)
+
+
+def test_responses_main_route():
+    print("[3] agent-eyes-main-vision 进入 main 路由")
+    app, vh, mh = _make_app(main_text="main-route")
+    c = TestClient(app)
+    c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "q"})
+    R.check("主模型被调用", _mcall(mh) >= 1)
+
+
+def test_responses_direct_route():
+    print("[4] agent-eyes-vision-direct 进入 direct 路由")
+    app, vh, mh = _make_app(vision_text="direct-route")
+    c = TestClient(app)
+    c.post("/v1/responses", json={"model": "agent-eyes-vision-direct", "input": "q"})
+    R.check("视觉模型被调用", _vcall(vh) >= 1)
+    R.check("主模型不被调用", _mcall(mh) == 0)
+
+
+def test_responses_instructions():
+    print("[5] instructions / system prompt 被处理")
+    app, vh, mh = _make_app(main_text="ok")
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "hi", "instructions": "be brief"})
+    R.check("instructions不报错", r.status_code == 200, str(r.status_code))
+
+
+def test_responses_array_input():
+    print("[6] 数组 input 文本能被处理")
+    app, vh, mh = _make_app(main_text="array-ok")
+    c = TestClient(app)
+    body = {"model": "agent-eyes-main-vision",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "array hello"}]}]}
+    r = c.post("/v1/responses", json=body)
+    R.check("数组input可用", r.status_code == 200, str(r.status_code))
+
+
+def test_responses_error():
+    print("[7] 错误请求返回清晰错误")
+    app, vh, mh = _make_app()
+    c = TestClient(app)
+    r = c.post("/v1/responses", data="not json", headers={"content-type": "application/json"})
+    R.check("坏JSON返回400", r.status_code == 400, str(r.status_code))
+    R.check("结构化错误", "error" in r.json(), str(r.json()))
+
+
+def test_chat_still_works():
+    print("[8] /v1/chat/completions 旧接口仍通过")
+    app, vh, mh = _make_app(main_text="chat-ok")
+    c = TestClient(app)
+    r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+    R.check("chat可用", r.status_code == 200, str(r.status_code))
+
+
+def test_models_still_works():
+    print("[9] /v1/models 仍返回现有模型")
+    app, vh, mh = _make_app()
+    c = TestClient(app)
+    r = c.get("/v1/models")
+    ids = [m["id"] for m in r.json()["data"]]
+    R.check("含main-vision", "agent-eyes-main-vision" in ids)
+    R.check("含vision-direct", "agent-eyes-vision-direct" in ids)
+
+
+def test_health_still_works():
+    print("[10] /v1/health 仍正常")
+    app, vh, mh = _make_app()
+    c = TestClient(app)
+    r = c.get("/v1/health")
+    R.check("health 200", r.status_code == 200, str(r.status_code))
+
+
+def test_responses_stream():
+    print("[11] stream=true 不崩溃，返回 Responses 风格事件")
+    app, vh, mh = _make_app(main_text="stream-text")
+    c = TestClient(app)
+    r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": "go", "stream": True})
+    R.check("stream 200", r.status_code == 200, str(r.status_code))
+    R.check("有response.created", "response.created" in r.text)
+    R.check("有delta", "output_text.delta" in r.text)
+    R.check("有response.completed", "response.completed" in r.text)
+    R.check("有DONE", "[DONE]" in r.text)
+
+
+def main() -> int:
+    print("Agent Eyes — 离线 Responses API 兼容测试 (不调用任何真实 API)")
+    print()
+    test_responses_not_404()
+    print()
+    test_responses_text_nonstream()
+    print()
+    test_responses_main_route()
+    print()
+    test_responses_direct_route()
+    print()
+    test_responses_instructions()
+    print()
+    test_responses_array_input()
+    print()
+    test_responses_error()
+    print()
+    test_chat_still_works()
+    print()
+    test_models_still_works()
+    print()
+    test_health_still_works()
+    print()
+    test_responses_stream()
+    p = Path(__file__).resolve().parent / "_offline_resp_usage.jsonl"
+    if p.exists():
+        p.unlink()
+    return R.summary()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

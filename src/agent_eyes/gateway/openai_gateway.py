@@ -138,14 +138,80 @@ def create_app() -> FastAPI:
 
         return JSONResponse(shape_non_stream(resp, model_name))
 
+    # ------------------------------------------------------------------
+    # POST /v1/responses  — Codex Responses API compatibility (V1.1).
+    # Converts the Responses request into the internal chat shape, delegates
+    # to the SAME Router (so dual routing / vision / B-layer all work), then
+    # shapes the result back into Responses-API style JSON.
+    # ------------------------------------------------------------------
+    @app.post("/v1/responses")
+    async def responses_api(request: Request):
+        ctx = get_context()
+        try:
+            body = await request.json()
+        except Exception:
+            return openai_error_response(
+                "请求体不是合法 JSON。", err_type="invalid_request_error", status=400
+            )
+
+        if not isinstance(body, dict):
+            return openai_error_response(
+                "请求体必须是 JSON 对象。",
+                err_type="invalid_request_error", status=400,
+            )
+
+        from .responses import responses_request_to_chat, shape_responses_non_stream, responses_sse_stream
+        from .. import LOCAL_DEFAULT_MODEL
+
+        chat_body = responses_request_to_chat(body)
+        model_name = chat_body.get("model") or LOCAL_DEFAULT_MODEL
+        stream = bool(chat_body.get("stream", False))
+
+        if stream:
+            return StreamingResponse(
+                responses_sse_stream(ctx.router, chat_body, model_name),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "keep-alive",
+                },
+            )
+
+        # Non-streaming: delegate to the same router used by chat/completions.
+        try:
+            resp = ctx.router.handle(chat_body)
+        except Exception as exc:  # noqa: BLE001
+            return openai_error_response(
+                f"内部错误: {type(exc).__name__}",
+                err_type="api_error", status=500,
+            )
+
+        if resp.error:
+            status = 502 if resp.error_kind in ("provider_error", "non_visual_output") else 500
+            kind_map = {
+                "auth_error": "invalid_request_error",
+                "insufficient_quota": "insufficient_quota",
+                "rate_limited": "rate_limit_exceeded",
+            }
+            return openai_error_response(
+                resp.error,
+                err_type=kind_map.get(resp.error_kind, "api_error"),
+                code=resp.error_kind,
+                status=status,
+            )
+
+        return JSONResponse(shape_responses_non_stream(resp, model_name))
+
     # Friendly root.
     @app.get("/")
     async def root():
         return {
             "service": "Agent Eyes",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "models_endpoint": "/v1/models",
             "chat_endpoint": "/v1/chat/completions",
+            "responses_endpoint": "/v1/responses",
             "health": "/v1/health",
         }
 

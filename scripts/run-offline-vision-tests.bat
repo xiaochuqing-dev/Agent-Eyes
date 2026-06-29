@@ -22,13 +22,18 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo ===== 1/2 视觉输出解析回归测试 =====
+echo ===== 1/3 视觉输出解析回归测试 =====
 python scripts/offline_vision_parser_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 2/2 双路由测试 =====
+echo ===== 2/3 双路由测试 =====
 python scripts/offline_route_test.py
+if errorlevel 1 goto :failed
+
+echo.
+echo ===== 3/3 Responses API 兼容测试 =====
+python scripts/offline_responses_test.py
 if errorlevel 1 goto :failed
 
 echo.
