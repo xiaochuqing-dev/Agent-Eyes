@@ -313,12 +313,12 @@ class AgentEyesApp:
         proto_row = ttk.Frame(info)
         proto_row.grid(row=4, column=1, columnspan=2, sticky="w", padx=4, pady=3)
         self._proto_display = {
-            "chat_completions": "Chat Completions (/v1/chat/completions)",
-            "responses": "Responses (/v1/responses，Codex 用)",
+            "chat_completions": "Chat",
+            "responses": "Responses",
         }
-        self.proto_var = tk.StringVar(value="Chat Completions (/v1/chat/completions)")
+        self.proto_var = tk.StringVar(value="Chat")
         proto_combo = ttk.Combobox(
-            proto_row, textvariable=self.proto_var, width=30, state="readonly",
+            proto_row, textvariable=self.proto_var, width=12, state="readonly",
             values=list(self._proto_display.values()),
         )
         proto_combo.pack(side="left")
