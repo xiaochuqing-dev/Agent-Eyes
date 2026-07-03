@@ -1,13 +1,23 @@
 """Offline multi-turn image-routing regression tests for Agent Eyes.
 
 Runs WITHOUT any network / real model / gateway. It verifies the multi-turn
-stale-image fix (see agent_eyes_fix_stale_image_routing_multiturn.txt):
+stale-image fix (see agent_eyes_fix_stale_image_routing_multiturn.txt) and the
+hash-dedupe fix (see agent_eyes_fix_image_hash_dedupe_routing.txt):
 
-  Scenario 1: single-turn image          -> vision called once
-  Scenario 2: turn-2 plain text          -> vision NOT called again, plain main
-  Scenario 3: turn-2 references prev img -> vision NOT called, reuse context
-  Scenario 4: re-upload same image       -> vision call hits cache (no re-burn)
-  Scenario 5: re-upload a new image      -> vision called, fresh context
+  Scenario 1:  single-turn image          -> vision called once
+  Scenario 2:  turn-2 plain text          -> vision NOT called again, plain main
+  Scenario 3:  turn-2 references prev img -> vision NOT called, reuse context
+  Scenario 4:  re-upload same image       -> vision call hits cache (no re-burn)
+  Scenario 5:  re-upload a new image      -> vision called, fresh context
+  Scenario 6:  stream turn-2 plain text   -> no vision progress
+  Scenario 7:  stream turn-2 reference    -> reuse progress, no vision call
+  Scenario 8:  ZCode re-attaches OLD image to last user msg + plain text
+              -> hash dedupe: NOT re-called, images stripped, no injection
+  Scenario 9:  ZCode re-attaches OLD image + user references it
+              -> reuse cached context, no vision call
+  Scenario 10: stream variant of scenario 8
+  Scenario 11: new image B after prior image A -> vision called for B only
+  Scenario 12: multi-turn plain project chat after an image -> never re-calls
 
 Run:
     python scripts/offline_multiturn_image_test.py
@@ -374,6 +384,175 @@ def test_scenario_7_stream_reference_reuse_progress():
             f"出现 {len(reuse_progress)} 条")
 
 
+# ---------------------------------------------------------------------------
+# Scenario 8 (hash-dedupe): ZCode re-attaches the OLD image to the last user
+# message on a plain-text follow-up. The image now sits in BOTH history and
+# the current turn. Hash dedupe must NOT re-call the vision model.
+# ---------------------------------------------------------------------------
+def test_scenario_8_zcode_reattaches_old_image_plain_text():
+    print("[场景8] ZCode 把旧图重塞进最新 user 消息 + 普通文本：不重调 vision")
+    router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="主模型回答。")
+    url = _img_url(_PNG_A)
+    # Turn 1: real image upload
+    router.handle({"model": "agent-eyes-main-vision",
+                   "messages": [_user_img_msg("请描述这张图", url)]})
+    v1 = _vision_called(vh)
+
+    # Turn 2: ZCode re-attaches the SAME old image to the latest user message
+    # even though the user only typed plain text. History also keeps the image.
+    messages2 = [
+        _user_img_msg("请描述这张图", url),
+        _assistant_msg("主模型回答。"),
+        {"role": "user", "content": [
+            {"type": "text", "text": "你能帮我做什么？"},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]},
+    ]
+    resp2 = router.handle({"model": "agent-eyes-main-vision", "messages": messages2})
+
+    R.check("vision调用次数未增加", _vision_called(vh) == v1,
+            f"t1={v1} t2={_vision_called(vh)}")
+    R.check("main被调用(第2次)", _main_called(mh) == 2, f"实际 {_main_called(mh)}")
+    R.check("无错误", resp2.error is None, str(resp2.error))
+    R.check("had_images=False(旧图不算新图)", resp2.had_images is False)
+    R.check("vision_used=False", resp2.vision_used is False)
+    # No visual context must be injected into a plain-text follow-up.
+    injected = [m for m in (mh["p"].last_messages or [])
+                if isinstance(m, dict) and m.get("role") == "system"
+                and "视觉上下文" in str(m.get("content", ""))]
+    R.check("未注入旧视觉上下文", len(injected) == 0, f"注入了 {len(injected)} 条")
+    # The re-attached stale image blocks must be stripped before the main call.
+    sent_imgs = sum(
+        1 for m in (mh["p"].last_messages or [])
+        if isinstance(m, dict) and isinstance(m.get("content"), list)
+        for b in m["content"]
+        if isinstance(b, dict) and b.get("type") in ("image_url", "image")
+    )
+    R.check("旧图片块已剥离", sent_imgs == 0, f"仍残留 {sent_imgs} 个图片块")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 9 (hash-dedupe): ZCode re-attaches the OLD image AND the user
+# references it -> reuse cached context (no vision call).
+# ---------------------------------------------------------------------------
+def test_scenario_9_zcode_reattaches_old_image_reference():
+    print("[场景9] ZCode 把旧图重塞进最新 user 消息 + 引用旧图：复用缓存，不重调 vision")
+    router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="继续分析。")
+    url = _img_url(_PNG_A)
+    router.handle({"model": "agent-eyes-main-vision",
+                   "messages": [_user_img_msg("请描述这张图", url)]})
+    v1 = _vision_called(vh)
+
+    messages2 = [
+        _user_img_msg("请描述这张图", url),
+        _assistant_msg("继续分析。"),
+        {"role": "user", "content": [
+            {"type": "text", "text": "继续分析这张图里还有什么"},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]},
+    ]
+    resp2 = router.handle({"model": "agent-eyes-main-vision", "messages": messages2})
+
+    R.check("vision调用次数未增加", _vision_called(vh) == v1,
+            f"t1={v1} t2={_vision_called(vh)}")
+    R.check("main被调用(第2次)", _main_called(mh) == 2, f"实际 {_main_called(mh)}")
+    R.check("无错误", resp2.error is None, str(resp2.error))
+    R.check("had_images=False", resp2.had_images is False)
+    R.check("vision_used=False", resp2.vision_used is False)
+    injected = [m for m in (mh["p"].last_messages or [])
+                if isinstance(m, dict) and m.get("role") == "system"
+                and "视觉上下文" in str(m.get("content", ""))]
+    R.check("复用了旧视觉上下文", len(injected) == 1, f"注入了 {len(injected)} 条")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 10 (hash-dedupe, streaming): ZCode re-attaches old image + plain
+# text -> no vision progress, vision not called.
+# ---------------------------------------------------------------------------
+def test_scenario_10_stream_zcode_reattaches_old_image():
+    print("[场景10] 流式：ZCode 重塞旧图 + 普通文本：无视觉进度，不调 vision")
+    router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="流式主模型回答。")
+    url = _img_url(_PNG_A)
+    list(router.handle_stream({"model": "agent-eyes-main-vision", "stream": True,
+                               "messages": [_user_img_msg("请描述这张图", url)]}))
+    v1 = _vision_called(vh)
+
+    messages2 = [
+        _user_img_msg("请描述这张图", url),
+        _assistant_msg("流式主模型回答。"),
+        {"role": "user", "content": [
+            {"type": "text", "text": "下一步呢"},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]},
+    ]
+    chunks = list(router.handle_stream(
+        {"model": "agent-eyes-main-vision", "stream": True, "messages": messages2}))
+
+    R.check("vision调用次数未增加", _vision_called(vh) == v1,
+            f"t1={v1} t2={_vision_called(vh)}")
+    vision_progress = [c for c in chunks if "progress" in c and "Agent Eyes" in c.get("progress", "")]
+    R.check("无视觉阶段进度提示", len(vision_progress) == 0,
+            f"出现 {len(vision_progress)} 条: {vision_progress}")
+    R.check("有内容输出", any("content" in c for c in chunks))
+
+
+# ---------------------------------------------------------------------------
+# Scenario 11 (hash-dedupe): upload a NEW image after a prior one -> vision
+# called again for the new hash only.
+# ---------------------------------------------------------------------------
+def test_scenario_11_new_image_after_prior():
+    print("[场景11] 先发图A，再发新图B(且B重塞进最新消息)：只对新图调一次 vision")
+    router, vh, mh = _make_router(vision_text=_packet_json("另一张截图"), main_text="新图分析。")
+    url_a = _img_url(_PNG_A)
+    url_b = _img_url(_PNG_B)
+    router.handle({"model": "agent-eyes-main-vision",
+                   "messages": [_user_img_msg("第一张图", url_a)]})
+    v1 = _vision_called(vh)
+
+    # Turn 2: a genuinely new image B (ZCode may also still carry A in history).
+    messages2 = [
+        _user_img_msg("第一张图", url_a),
+        _assistant_msg("新图分析。"),
+        _user_img_msg("第二张图", url_b),
+    ]
+    resp2 = router.handle({"model": "agent-eyes-main-vision", "messages": messages2})
+    v2 = _vision_called(vh)
+
+    R.check("vision对新图再调一次", v2 == v1 + 1, f"t1={v1} t2={v2}")
+    R.check("无错误", resp2.error is None, str(resp2.error))
+    R.check("had_images=True", resp2.had_images is True)
+    R.check("vision_used=True", resp2.vision_used is True)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 12 (hash-dedupe): multi-turn plain-text project chat after an image
+# never re-triggers vision and never injects old context.
+# ---------------------------------------------------------------------------
+def test_scenario_12_multiturn_plain_project_chat():
+    print("[场景12] 发图后连续多轮纯文本项目聊天：全程不调 vision，不注入旧上下文")
+    router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="主模型回答。")
+    url = _img_url(_PNG_A)
+    messages = [_user_img_msg("请描述这张图", url)]
+    router.handle({"model": "agent-eyes-main-vision", "messages": messages})
+    v1 = _vision_called(vh)
+
+    followups = ["下一步怎么做？", "你能帮我写代码吗？", "帮我总结一下。"]
+    for i, q in enumerate(followups, start=2):
+        messages = messages + [
+            _assistant_msg("主模型回答。"),
+            _user_text_msg(q),
+        ]
+        resp = router.handle({"model": "agent-eyes-main-vision", "messages": messages})
+        R.check(f"第{i}轮vision未再调用", _vision_called(vh) == v1,
+                f"v1={v1} now={_vision_called(vh)}")
+        R.check(f"第{i}轮had_images=False", resp.had_images is False)
+        R.check(f"第{i}轮vision_used=False", resp.vision_used is False)
+        injected = [m for m in (mh["p"].last_messages or [])
+                    if isinstance(m, dict) and m.get("role") == "system"
+                    and "视觉上下文" in str(m.get("content", ""))]
+        R.check(f"第{i}轮未注入旧视觉上下文", len(injected) == 0, f"注入了 {len(injected)} 条")
+
+
 def main() -> int:
     print("Agent Eyes — 离线多轮图片路由测试 (不调用任何真实 API)")
     print()
@@ -390,6 +569,16 @@ def main() -> int:
     test_scenario_6_stream_plain_text_no_vision_progress()
     print()
     test_scenario_7_stream_reference_reuse_progress()
+    print()
+    test_scenario_8_zcode_reattaches_old_image_plain_text()
+    print()
+    test_scenario_9_zcode_reattaches_old_image_reference()
+    print()
+    test_scenario_10_stream_zcode_reattaches_old_image()
+    print()
+    test_scenario_11_new_image_after_prior()
+    print()
+    test_scenario_12_multiturn_plain_project_chat()
     # cleanup temp log
     p = Path(__file__).resolve().parent / "_offline_multiturn_usage.jsonl"
     if p.exists():

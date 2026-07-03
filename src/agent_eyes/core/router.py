@@ -32,7 +32,6 @@ from ..providers.base import ProviderCallResult, ProviderError
 from ..providers.main_provider import make_main_provider
 from ..providers.vision_provider import make_vision_provider
 from ..utils.image import (
-    count_history_images,
     extract_user_text_from_content,
     find_image_blocks_in_last_user_message,
     resolve_all_images,
@@ -264,16 +263,19 @@ class Router:
 
     def _handle_to_main(self, request: dict[str, Any]) -> RoutedResponse:
         messages = request.get("messages") or []
-        # Multi-turn fix: a vision call is driven by NEW images in the CURRENT
-        # turn only. Images left over in history must NOT re-trigger the vision
-        # model on every follow-up text question.
-        new_image_blocks = find_image_blocks_in_last_user_message(messages)
-        had_images = bool(new_image_blocks)
-        history_images = count_history_images(messages)
         model = str(request.get("model") or self.settings.local_model)
+        last_user_blocks = find_image_blocks_in_last_user_message(messages)
+        # Hash-dedupe routing: only a genuinely NEW image hash drives a vision
+        # call. ZCode re-attaches stale images to the latest user message on
+        # plain-text follow-ups; those are recognized as already-processed and
+        # routed as a no-new-image turn (reuse if referenced, else plain text).
+        has_new_image = (
+            bool(last_user_blocks)
+            and self.pipeline.last_user_has_new_image(last_user_blocks)
+        )
 
-        if had_images:
-            vres = self.pipeline.run(messages, progress=None)
+        if has_new_image:
+            vres = self.pipeline.run(messages, progress=None, last_user_blocks=last_user_blocks)
             if vres.error:
                 return RoutedResponse(
                     content="",
@@ -284,25 +286,32 @@ class Router:
                     vision_used=False,
                     response_mode=ROUTE_TO_MAIN,
                 )
+            had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
-            vision_used = vres.packet is not None
-        elif history_images > 0 and _user_references_previous_image(
-            _collect_user_text(messages)
-        ):
-            # No new image, but the user explicitly points back at the previous
-            # image: reuse the cached visual context as text for the main model.
-            # This does NOT call the vision model again.
+            vision_used = had_images
+        elif _user_references_previous_image(_collect_user_text(messages)) and \
+                self.pipeline.has_processed_any_image():
+            # No NEW image this turn, but the user explicitly points back at the
+            # previous image AND we have processed one before: reuse the cached
+            # visual context as text for the main model. No vision model call.
+            # This also covers ZCode re-attaching a stale image while the user
+            # references it — reuse, never re-burn.
             reused = _reuse_rewritten_messages(self.pipeline, messages)
             if reused is not None:
                 forward_messages = reused
-                vision_used = False
             else:
-                # No reusable context available (cache evicted / disabled):
-                # fall back to plain text — do NOT call the vision model.
-                forward_messages = messages
-                vision_used = False
+                forward_messages = self.pipeline.strip_images(messages)
+            had_images = False
+            vision_used = False
         else:
-            forward_messages = messages
+            # Plain text (or stale re-attached image with no reference): strip
+            # any re-attached image blocks so the main model isn't fed raw
+            # base64, and forward as plain text. No vision call, no injection.
+            forward_messages = (
+                self.pipeline.strip_images(messages)
+                if last_user_blocks else messages
+            )
+            had_images = False
             vision_used = False
 
         provider = self._main_provider()
@@ -355,46 +364,53 @@ class Router:
         self, request: dict[str, Any]
     ) -> Iterator[dict[str, Any]]:
         messages = request.get("messages") or []
-        # Multi-turn fix: only NEW images in the current turn trigger vision.
-        new_image_blocks = find_image_blocks_in_last_user_message(messages)
-        had_images = bool(new_image_blocks)
-        history_images = count_history_images(messages)
+        last_user_blocks = find_image_blocks_in_last_user_message(messages)
         progress_on = self.settings.progress_mode != "off"
+        had_images = False
+        # Hash-dedupe routing: only a genuinely NEW image hash drives a vision
+        # call. Stale images ZCode re-attaches are routed as a no-new-image
+        # turn (reuse if referenced, else plain text with images stripped).
+        has_new_image = (
+            bool(last_user_blocks)
+            and self.pipeline.last_user_has_new_image(last_user_blocks)
+        )
 
-        def emit_progress(msg: str):
-            if progress_on:
-                yield {"progress": msg}
-
-        if had_images:
-            # The pipeline wants a callback; we adapt it to the generator by
-            # collecting progress strings, then yielding them before forwarding.
+        if has_new_image:
             collected: list[str] = []
 
             def collect(msg: str):
                 collected.append(msg)
 
-            vres = self.pipeline.run(messages, progress=collect)
+            vres = self.pipeline.run(
+                messages, progress=collect, last_user_blocks=last_user_blocks
+            )
             for p in collected:
                 if progress_on:
                     yield {"progress": p}
             if vres.error:
                 yield {"error": vres.error, "error_kind": vres.error_kind or "provider_error"}
                 return
+            had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
-        elif history_images > 0 and _user_references_previous_image(
-            _collect_user_text(messages)
-        ):
-            # No new image, but the user references the previous one: reuse the
-            # cached visual context as text. No vision model call, no re-resolve.
+        elif _user_references_previous_image(_collect_user_text(messages)) and \
+                self.pipeline.has_processed_any_image():
+            # No NEW image this turn, but the user references the previous one
+            # AND we have processed one before: reuse the cached visual context
+            # as text. No vision model call, no re-resolve.
             reused = _reuse_rewritten_messages(self.pipeline, messages)
             if reused is not None:
                 if progress_on:
                     yield {"progress": "[Agent Eyes] 本轮未检测到新图片，正在复用上一张图片的视觉上下文……"}
                 forward_messages = reused
             else:
-                forward_messages = messages
+                forward_messages = self.pipeline.strip_images(messages)
         else:
-            forward_messages = messages
+            # Plain text (or stale re-attached image with no reference): strip
+            # any re-attached image blocks and forward as plain text.
+            forward_messages = (
+                self.pipeline.strip_images(messages)
+                if last_user_blocks else messages
+            )
 
         provider = self._main_provider()
         pt = ct = 0

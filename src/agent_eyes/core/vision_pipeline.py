@@ -50,6 +50,35 @@ ProgressFn = Callable[[str], None]
 
 
 @dataclass
+class ImageClassification:
+    """How the current turn's images classify against processed hashes.
+
+    ``last_user_blocks`` are the raw image_url blocks found in the LAST user
+    message only (ZCode re-attaches stale images there, so scanning the whole
+    history would mis-classify them as new). After resolving + hashing:
+
+      * ``new_hashes``         — hashes never seen before (drive a vision call)
+      * ``known_hashes``       — hashes already processed in an earlier turn
+      * ``new_refs``           — resolved ImageRefs for new_hashes only
+      * ``all_last_user_hashes`` — every hash from the last user message, in
+                                    order; used as the cache key after a fresh
+                                    vision call so a re-attachment of the same
+                                    set hits the cache next time
+      * ``any_new``            — len(new_hashes) > 0
+    """
+
+    new_hashes: list[str] = field(default_factory=list)
+    known_hashes: list[str] = field(default_factory=list)
+    new_refs: list = field(default_factory=list)
+    all_last_user_hashes: list[str] = field(default_factory=list)
+    fetch_error: str | None = None
+
+    @property
+    def any_new(self) -> bool:
+        return len(self.new_hashes) > 0
+
+
+@dataclass
 class VisionResult:
     """Outcome of running the vision pipeline on a request."""
 
@@ -154,6 +183,41 @@ def _inject_context_before_last_user(
     return out
 
 
+def _strip_images_from_messages(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return a new messages list with every image block removed (no context
+    injected). Used when a turn's images are all already-processed: we drop the
+    stale image blocks so the main model isn't fed raw base64, and inject NO
+    visual context (the user didn't reference the image).
+    """
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            new_content = [
+                b for b in content
+                if not (isinstance(b, dict) and b.get("type") in ("image_url", "image"))
+            ]
+            msg = {**msg, "content": new_content}
+        out.append(msg)
+    return out
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    """Return items with duplicates removed, preserving first-seen order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for it in items:
+        if it not in seen:
+            seen.add(it)
+            out.append(it)
+    return out
+
+
 class VisionPipeline:
     def __init__(
         self,
@@ -169,23 +233,55 @@ class VisionPipeline:
             enabled=settings.cache_enabled, max_entries=settings.cache_max_entries
         )
         self.privacy = PrivacyGate(settings)
-        # Remember the hashes of the most-recently-produced visual context so a
-        # later no-image turn that explicitly references "this image" can reuse
-        # the cached context WITHOUT re-calling the vision model (spec fix:
-        # multi-turn stale image routing).
+        # Hash-based dedupe (spec fix: image-hash dedupe routing). A vision call
+        # happens ONLY when the current turn introduces a hash we have never
+        # processed. Stale images that ZCode re-attaches to the latest user
+        # message are recognized as known and never re-burn vision tokens.
+        self.processed_image_hashes: set[str] = set()
         self.last_image_hashes: list[str] = []
+        # Last reusable visual context, kept as the formatted text block so it
+        # survives even if the cache evicts the entry (bounded LRU). The router
+        # injects this when the user explicitly references the previous image.
+        self.last_visual_context: str | None = None
 
     # ------------------------------------------------------------------
     def binding(self) -> VisionLevelBinding:
         return get_binding(self.settings.vision_level)
 
     # ------------------------------------------------------------------
+    def last_user_has_new_image(self, last_user_blocks: list[dict]) -> bool:
+        """Cheap classify: does the current turn's last-user-message contain at
+        least one image hash we have NOT processed before?
+
+        Resolves + hashes the blocks but does NOT call the vision model. The
+        router uses this to pick the reuse path vs the fresh-vision path when
+        ZCode re-attaches stale images. Returns False on resolve failure (the
+        full ``run()`` will surface the error).
+        """
+        if not last_user_blocks:
+            return False
+        try:
+            refs = resolve_all_images(last_user_blocks)
+        except Exception:  # noqa: BLE001 - let run() report a clean error
+            return False
+        return any(r.sha256 not in self.processed_image_hashes for r in refs)
+
     def run(
         self,
         messages: list[dict[str, Any]],
         progress: ProgressFn | None = None,
+        last_user_blocks: list[dict] | None = None,
     ) -> VisionResult:
-        blocks = find_image_blocks(messages)
+        """Run the vision pipeline for the CURRENT turn.
+
+        ``last_user_blocks`` are the image_url blocks found in the LAST user
+        message only. Per the hash-dedupe fix we resolve ONLY those (ZCode
+        re-attaches stale images to the latest user message on plain-text
+        follow-ups, so scanning the whole history would both mis-classify them
+        as new AND pollute the cache key with duplicates). A vision call is made
+        only for hashes not already in ``processed_image_hashes``.
+        """
+        blocks = last_user_blocks if last_user_blocks is not None else find_image_blocks(messages)
         if not blocks:
             return VisionResult(had_images=False, rewritten_messages=messages)
 
@@ -199,8 +295,6 @@ class VisionPipeline:
             return result
 
         # --- Resolve images (may raise -> caught here) ---
-        if progress:
-            progress("[Agent Eyes] 已检测到本轮新图片，正在生成视觉上下文……")
         try:
             refs = resolve_all_images(blocks)
         except ImageFetchError as exc:
@@ -212,14 +306,34 @@ class VisionPipeline:
 
         image_hashes = [r.sha256 for r in refs]
 
-        # --- Cache hit? ---
-        cached = self.cache.get(image_hashes)
+        # --- Hash dedupe: split into new vs known ---
+        new_refs = [r for r, h in zip(refs, image_hashes) if h not in self.processed_image_hashes]
+        new_hashes = [h for h in image_hashes if h not in self.processed_image_hashes]
+        if not new_hashes:
+            # Every image in this turn was already processed (ZCode re-attached
+            # a stale image). Do NOT call the vision model, do NOT inject
+            # context. The router decides whether to reuse the last context
+            # (when the user references the image) or treat it as plain text.
+            # We refresh last_image_hashes so a reference follow-up can reuse.
+            self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
+            result.used_cache = True
+            result.rewritten_messages = _strip_images_from_messages(messages)
+            return result
+
+        # --- Genuinely new image(s): announce + (maybe) call vision ---
+        if progress:
+            progress("[Agent Eyes] 已检测到新图片，正在生成视觉上下文……")
+
+        # --- Cache hit for this exact NEW set? ---
+        cached = self.cache.get(new_hashes)
         if cached is not None:
             result.used_cache = True
             result.packet = cached
-            self.last_image_hashes = list(image_hashes)
+            self.processed_image_hashes.update(new_hashes)
+            self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
+            self.last_visual_context = _format_packet_for_main_model(cached)
             result.rewritten_messages = _replace_images_with_context(
-                messages, _format_packet_for_main_model(cached)
+                messages, self.last_visual_context
             )
             if progress:
                 progress("[Agent Eyes] 视觉上下文已生成（命中缓存），正在交给主模型分析……")
@@ -231,7 +345,7 @@ class VisionPipeline:
         provider = make_vision_provider(self.settings.vision)
 
         call_result, parse_res = self._call_with_retry(
-            provider, prompt, user_text, refs, binding
+            provider, prompt, user_text, new_refs, binding
         )
         result.vision_call = call_result
 
@@ -239,7 +353,7 @@ class VisionPipeline:
             # Technical failure to even reach the provider.
             result.error = parse_res.message if parse_res else "视觉模型调用失败。"
             result.error_kind = parse_res.error_kind if parse_res else EK_PROVIDER_ERROR
-            self._log_vision(None, binding, refs, parse_res)
+            self._log_vision(None, binding, new_refs, parse_res)
             return result
 
         # Usable packet (full success OR partial recovery OR overreach-cleaned).
@@ -250,12 +364,14 @@ class VisionPipeline:
             result.warning_kind = parse_res.warning_kind
             result.error_kind = EK_SUCCESS if not parse_res.partial else parse_res.error_kind
             result.overreach_blocked = parse_res.overreach_cleaned
-            self.cache.put(image_hashes, packet)
-            self.last_image_hashes = list(image_hashes)
+            self.cache.put(new_hashes, packet)
+            self.processed_image_hashes.update(new_hashes)
+            self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
+            self.last_visual_context = _format_packet_for_main_model(packet)
             result.rewritten_messages = _replace_images_with_context(
-                messages, _format_packet_for_main_model(packet)
+                messages, self.last_visual_context
             )
-            self._log_vision(call_result, binding, refs, parse_res)
+            self._log_vision(call_result, binding, new_refs, parse_res)
             if progress:
                 tag = "（部分容错）" if parse_res.partial else ("（已清洗越权）" if parse_res.overreach_cleaned else "")
                 progress(f"[Agent Eyes] 视觉上下文已生成{tag}，正在交给主模型分析……")
@@ -264,7 +380,7 @@ class VisionPipeline:
         # Not usable at all — surface the stable error_kind + message.
         result.error = parse_res.message
         result.error_kind = parse_res.error_kind
-        self._log_vision(call_result, binding, refs, parse_res)
+        self._log_vision(call_result, binding, new_refs, parse_res)
         return result
 
     # ------------------------------------------------------------------
@@ -322,12 +438,15 @@ class VisionPipeline:
     # as plain text for the main model. This NEVER calls the vision model.
     # ------------------------------------------------------------------
     def reuse_last_context(self) -> str | None:
-        """Return the formatted last visual context if it is still cached.
+        """Return the formatted last visual context if one is still available.
 
-        Returns None when there is no remembered image hash or the cache no
-        longer holds it (e.g. cache disabled / evicted). Reusing the context
-        does NOT call the vision model — it only reads the cached packet.
+        Prefers the in-memory ``last_visual_context`` (survives cache eviction);
+        falls back to the cache keyed by ``last_image_hashes``. Reusing the
+        context does NOT call the vision model — it only reads cached output.
+        Returns None when no prior image was ever processed.
         """
+        if self.last_visual_context is not None:
+            return self.last_visual_context
         if not self.last_image_hashes:
             return None
         packet = self.cache.get(list(self.last_image_hashes))
@@ -346,6 +465,23 @@ class VisionPipeline:
         model can ground its answer on the earlier image's evidence.
         """
         return _inject_context_before_last_user(messages, context_text)
+
+    def has_processed_any_image(self) -> bool:
+        """True iff at least one image has been processed (or reused from cache)
+        in this session. The router uses this to decide whether a no-new-image
+        turn that references the previous image can reuse context.
+        """
+        return self.last_visual_context is not None or bool(self.last_image_hashes)
+
+    def strip_images(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop every image block from messages (no context injected).
+
+        Used by the router for stale-image turns where the user does NOT
+        reference the previous image: the re-attached image blocks must not be
+        forwarded to the main model as raw base64, but no visual context is
+        injected either.
+        """
+        return _strip_images_from_messages(messages)
 
     # ------------------------------------------------------------------
     def _log_vision(
