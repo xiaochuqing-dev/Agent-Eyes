@@ -49,6 +49,35 @@ from ..utils.image import (
 ProgressFn = Callable[[str], None]
 
 
+# ---------------------------------------------------------------------------
+# Visual-context / image-hash strong binding (phase 1 context-safety fix).
+#
+# Every visual context we inject into the main model MUST be traceable to a
+# concrete image hash. We keep:
+#   * ``context_by_hash``  — map image_hash -> formatted context text, so a
+#     follow-up that references "this image" can only reuse the context that
+#     was actually produced FOR that image (never a different image's context).
+#   * ``last_binding``     — the binding for the most recently processed image
+#     set, used by the no-new-image reuse path. Unlike the old
+#     ``last_visual_context`` it carries the hashes it belongs to, so the
+#     router can refuse cross-image reuse.
+# ---------------------------------------------------------------------------
+@dataclass
+class VisualContextBinding:
+    """A formatted visual-context block plus the image hashes it belongs to.
+
+    ``image_hashes`` is the *authoritative* set this context was generated
+    from. The router compares it against the current request's image hashes
+    before injecting — a mismatch means the context does NOT belong to this
+    turn's image and must not be used (cross-image pollution guard).
+    """
+
+    image_hashes: list[str]
+    context_text: str
+    # Whether this came from a fresh vision call (True) or a cache hit (False).
+    fresh: bool = True
+
+
 @dataclass
 class ImageClassification:
     """How the current turn's images classify against processed hashes.
@@ -243,10 +272,38 @@ class VisionPipeline:
         # survives even if the cache evicts the entry (bounded LRU). The router
         # injects this when the user explicitly references the previous image.
         self.last_visual_context: str | None = None
+        # Phase 1 context-safety: image_hash -> formatted context text, so a
+        # reuse path can ONLY pull context that was generated for the exact
+        # image(s) the user is referencing. Prevents cross-image pollution
+        # (e.g. landscape image answered with a prior Windows-screenshot
+        # context). ``last_binding`` carries the hashes the current
+        # ``last_visual_context`` belongs to.
+        self.context_by_hash: dict[str, str] = {}
+        self.last_binding: VisualContextBinding | None = None
 
     # ------------------------------------------------------------------
     def binding(self) -> VisionLevelBinding:
         return get_binding(self.settings.vision_level)
+
+    def _register_binding(
+        self, image_hashes: list[str], context_text: str, *, fresh: bool
+    ) -> None:
+        """Record a visual_context -> image_hash binding (phase 1 safety).
+
+        Every hash in ``image_hashes`` becomes a key in ``context_by_hash`` so a
+        later reuse path can only retrieve this context by naming the exact
+        image it was generated from. Also updates ``last_binding`` so the
+        no-image-but-references-previous path points at the right context.
+        """
+        if not image_hashes or not context_text:
+            return
+        for h in image_hashes:
+            self.context_by_hash[h] = context_text
+        self.last_binding = VisualContextBinding(
+            image_hashes=list(image_hashes),
+            context_text=context_text,
+            fresh=fresh,
+        )
 
     # ------------------------------------------------------------------
     def last_user_has_new_image(self, last_user_blocks: list[dict]) -> bool:
@@ -265,6 +322,87 @@ class VisionPipeline:
         except Exception:  # noqa: BLE001 - let run() report a clean error
             return False
         return any(r.sha256 not in self.processed_image_hashes for r in refs)
+
+    # ------------------------------------------------------------------
+    # Phase 1 context-safety: explicit classification with fail-closed.
+    # ------------------------------------------------------------------
+    def classify_last_user_images(
+        self, last_user_blocks: list[dict]
+    ) -> ImageClassification:
+        """Classify the current turn's images WITHOUT swallowing failures.
+
+        Unlike :meth:`last_user_has_new_image` (which returns ``False`` on a
+        resolve failure and lets the router fall through to a reuse / plain-text
+        path), this method records the failure on the returned
+        :class:`ImageClassification`. The router treats ``fetch_error`` as a
+        hard fail-closed: it returns a safety error instead of ever reusing an
+        old image's context to "cover" for the unreadable current image.
+
+        Returns an :class:`ImageClassification` with:
+          * ``fetch_error`` set when the current image could not be
+            resolved / hashed;
+          * otherwise ``new_hashes`` / ``known_hashes`` populated.
+        """
+        cls = ImageClassification()
+        if not last_user_blocks:
+            return cls
+        try:
+            refs = resolve_all_images(last_user_blocks)
+        except ImageFetchError as exc:
+            cls.fetch_error = f"图片处理失败: {exc}"
+            return cls
+        except Exception as exc:  # noqa: BLE001 - surface a single clean error
+            cls.fetch_error = f"图片处理失败: {type(exc).__name__}"
+            return cls
+        all_hashes = [r.sha256 for r in refs]
+        cls.all_last_user_hashes = list(_dedupe_preserve_order(all_hashes))
+        for ref in refs:
+            if ref.sha256 in self.processed_image_hashes:
+                if ref.sha256 not in cls.known_hashes:
+                    cls.known_hashes.append(ref.sha256)
+            else:
+                if ref.sha256 not in cls.new_hashes:
+                    cls.new_hashes.append(ref.sha256)
+                    cls.new_refs.append(ref)
+        return cls
+
+    def reuse_context_for_hashes(
+        self, image_hashes: list[str]
+    ) -> str | None:
+        """Reuse visual context ONLY if it is bound to ``image_hashes``.
+
+        This is the phase 1 cross-image pollution guard. When the current turn
+        re-attaches a previously-processed image (ZCode does this) and the user
+        references "this image", we look up the context by the EXACT hashes in
+        the current request — never by a fuzzy "last context". If the requested
+        hashes have no bound context, we return ``None`` and the router must
+        NOT inject anything (fail-closed reuse miss), rather than substituting
+        a different image's context.
+
+        ``image_hashes`` may be empty (a plain-text reference with no image
+        re-attached); in that case we fall back to the last binding, since the
+        user is clearly pointing back at the previous turn's image and there is
+        no current image to mismatch against.
+        """
+        if image_hashes:
+            # Prefer a context bound to every requested hash (multi-image set).
+            for h in image_hashes:
+                ctx = self.context_by_hash.get(h)
+                if ctx is not None:
+                    return ctx
+            # None of the requested hashes have a bound context -> refuse.
+            return None
+        # No image in the current turn but the user references the previous one.
+        if self.last_binding is not None:
+            return self.last_binding.context_text
+        if self.last_visual_context is not None:
+            return self.last_visual_context
+        if not self.last_image_hashes:
+            return None
+        packet = self.cache.get(list(self.last_image_hashes))
+        if packet is None:
+            return None
+        return _format_packet_for_main_model(packet)
 
     def run(
         self,
@@ -332,6 +470,7 @@ class VisionPipeline:
             self.processed_image_hashes.update(new_hashes)
             self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
             self.last_visual_context = _format_packet_for_main_model(cached)
+            self._register_binding(new_hashes, self.last_visual_context, fresh=False)
             result.rewritten_messages = _replace_images_with_context(
                 messages, self.last_visual_context
             )
@@ -368,6 +507,7 @@ class VisionPipeline:
             self.processed_image_hashes.update(new_hashes)
             self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
             self.last_visual_context = _format_packet_for_main_model(packet)
+            self._register_binding(new_hashes, self.last_visual_context, fresh=True)
             result.rewritten_messages = _replace_images_with_context(
                 messages, self.last_visual_context
             )

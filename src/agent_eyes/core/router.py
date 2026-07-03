@@ -19,6 +19,12 @@ from typing import Any, Iterator
 from ..config.settings import Settings
 from ..core.cost import CallCost, CostTracker
 from ..core.privacy import PrivacyGate
+from ..core.tool_guard import (
+    guard_content,
+    guard_stream,
+    messages_contain_tool_results,
+    strip_tool_fields,
+)
 from ..core.vision_levels import (
     ROUTE_DIRECT,
     ROUTE_TO_MAIN,
@@ -89,7 +95,14 @@ class Router:
         return p
 
     def _main_kwargs(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Pick the OpenAI params we forward from the inbound request."""
+        """Pick the OpenAI params we forward from the inbound request.
+
+        Tool-bearing fields (tools / tool_choice / functions / ...) are NEVER
+        forwarded to the main model: Agent Eyes is a vision gateway, not a tool
+        backend, and passing them would induce a plain-text model to emit pseudo
+        tool-call text. They are stripped upstream in ``_handle_to_main`` /
+        ``_handle_to_main_stream``; this method only ever sees a cleaned body.
+        """
         kw: dict[str, Any] = {}
         for k in ("temperature", "top_p", "stop"):
             if k in request and request[k] is not None:
@@ -262,17 +275,37 @@ class Router:
         return self._handle_to_main(request)
 
     def _handle_to_main(self, request: dict[str, Any]) -> RoutedResponse:
+        # Phase 1: strip tool-bearing fields so they never reach the main model
+        # (would induce pseudo tool-call output). The cleaned body is what the
+        # rest of this method sees.
+        request = strip_tool_fields(request, logger=self.logger)
         messages = request.get("messages") or []
         model = str(request.get("model") or self.settings.local_model)
         last_user_blocks = find_image_blocks_in_last_user_message(messages)
-        # Hash-dedupe routing: only a genuinely NEW image hash drives a vision
-        # call. ZCode re-attaches stale images to the latest user message on
-        # plain-text follow-ups; those are recognized as already-processed and
-        # routed as a no-new-image turn (reuse if referenced, else plain text).
-        has_new_image = (
-            bool(last_user_blocks)
-            and self.pipeline.last_user_has_new_image(last_user_blocks)
-        )
+
+        # --- Classify the current turn's images (fail-closed on resolve error) ---
+        # Unlike the old last_user_has_new_image() (which swallowed resolve
+        # failures and could fall through to a reuse path injecting a *different*
+        # image's context), classify_last_user_images() records the failure so
+        # we can fail closed: return a safety error instead of ever substituting
+        # an old image's visual context for an unreadable current one.
+        cls = self.pipeline.classify_last_user_images(last_user_blocks)
+        if cls.fetch_error:
+            return RoutedResponse(
+                content="",
+                model=model,
+                error=(
+                    "检测到图片，但无法安全读取本轮图片，因此不会使用历史图片上下文替代。"
+                    f"（{cls.fetch_error}）"
+                ),
+                error_kind="image_error",
+                had_images=True,
+                vision_used=False,
+                response_mode=ROUTE_TO_MAIN,
+            )
+
+        user_refs_prev = _user_references_previous_image(_collect_user_text(messages))
+        has_new_image = bool(cls.new_hashes)
 
         if has_new_image:
             vres = self.pipeline.run(messages, progress=None, last_user_blocks=last_user_blocks)
@@ -289,18 +322,32 @@ class Router:
             had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
             vision_used = had_images
-        elif _user_references_previous_image(_collect_user_text(messages)) and \
-                self.pipeline.has_processed_any_image():
-            # No NEW image this turn, but the user explicitly points back at the
-            # previous image AND we have processed one before: reuse the cached
-            # visual context as text for the main model. No vision model call.
-            # This also covers ZCode re-attaching a stale image while the user
-            # references it — reuse, never re-burn.
-            reused = _reuse_rewritten_messages(self.pipeline, messages)
+        elif cls.known_hashes and user_refs_prev:
+            # No NEW image this turn, but a previously-processed image is
+            # re-attached AND the user references it: reuse ONLY the context
+            # bound to those exact hashes (cross-image pollution guard). If the
+            # bound context is missing, fail closed — strip the image and do
+            # NOT inject anything, rather than substituting another image's
+            # context.
+            reused = _reuse_rewritten_messages_for_hashes(
+                self.pipeline, messages, cls.known_hashes
+            )
             if reused is not None:
                 forward_messages = reused
             else:
                 forward_messages = self.pipeline.strip_images(messages)
+            had_images = False
+            vision_used = False
+        elif user_refs_prev and self.pipeline.has_processed_any_image():
+            # No image in this turn at all, but the user explicitly points back
+            # at the previous image: reuse the last binding's context. No vision
+            # call, no re-resolve.
+            reused = _reuse_rewritten_messages_for_hashes(self.pipeline, messages, [])
+            if reused is not None:
+                forward_messages = reused
+            else:
+                forward_messages = self.pipeline.strip_images(messages) \
+                    if last_user_blocks else messages
             had_images = False
             vision_used = False
         else:
@@ -335,8 +382,12 @@ class Router:
             had_images,
             success=True,
         )
+        # Phase 1: block pseudo tool-call text before it reaches the client.
+        safe_content, blocked = guard_content(res.content or "")
+        if blocked:
+            self.logger.debug("pseudo_tool_call_blocked route=non_stream")
         return RoutedResponse(
-            content=res.content,
+            content=safe_content,
             reasoning=res.reasoning if self.settings.main.enable_reasoning else None,
             usage=res.usage,
             finish_reason=res.finish_reason,
@@ -363,17 +414,27 @@ class Router:
     def _handle_to_main_stream(
         self, request: dict[str, Any]
     ) -> Iterator[dict[str, Any]]:
+        # Phase 1: strip tool-bearing fields before any model call.
+        request = strip_tool_fields(request, logger=self.logger)
         messages = request.get("messages") or []
         last_user_blocks = find_image_blocks_in_last_user_message(messages)
         progress_on = self.settings.progress_mode != "off"
         had_images = False
-        # Hash-dedupe routing: only a genuinely NEW image hash drives a vision
-        # call. Stale images ZCode re-attaches are routed as a no-new-image
-        # turn (reuse if referenced, else plain text with images stripped).
-        has_new_image = (
-            bool(last_user_blocks)
-            and self.pipeline.last_user_has_new_image(last_user_blocks)
-        )
+
+        # Classify with fail-closed semantics (see _handle_to_main).
+        cls = self.pipeline.classify_last_user_images(last_user_blocks)
+        if cls.fetch_error:
+            yield {
+                "error": (
+                    "检测到图片，但无法安全读取本轮图片，因此不会使用历史图片上下文替代。"
+                    f"（{cls.fetch_error}）"
+                ),
+                "error_kind": "image_error",
+            }
+            return
+
+        user_refs_prev = _user_references_previous_image(_collect_user_text(messages))
+        has_new_image = bool(cls.new_hashes)
 
         if has_new_image:
             collected: list[str] = []
@@ -392,18 +453,31 @@ class Router:
                 return
             had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
-        elif _user_references_previous_image(_collect_user_text(messages)) and \
-                self.pipeline.has_processed_any_image():
-            # No NEW image this turn, but the user references the previous one
-            # AND we have processed one before: reuse the cached visual context
-            # as text. No vision model call, no re-resolve.
-            reused = _reuse_rewritten_messages(self.pipeline, messages)
+        elif cls.known_hashes and user_refs_prev:
+            # Re-attached known image + user references it: reuse only the
+            # context bound to these exact hashes (cross-image pollution guard).
+            reused = _reuse_rewritten_messages_for_hashes(
+                self.pipeline, messages, cls.known_hashes
+            )
             if reused is not None:
                 if progress_on:
                     yield {"progress": "[Agent Eyes] 本轮未检测到新图片，正在复用上一张图片的视觉上下文……"}
                 forward_messages = reused
             else:
                 forward_messages = self.pipeline.strip_images(messages)
+        elif user_refs_prev and self.pipeline.has_processed_any_image():
+            # No image this turn but user references the previous one: reuse
+            # the last binding's context. No vision call, no re-resolve.
+            reused = _reuse_rewritten_messages_for_hashes(self.pipeline, messages, [])
+            if reused is not None:
+                if progress_on:
+                    yield {"progress": "[Agent Eyes] 本轮未检测到新图片，正在复用上一张图片的视觉上下文……"}
+                forward_messages = reused
+            else:
+                forward_messages = (
+                    self.pipeline.strip_images(messages)
+                    if last_user_blocks else messages
+                )
         else:
             # Plain text (or stale re-attached image with no reference): strip
             # any re-attached image blocks and forward as plain text.
@@ -414,28 +488,36 @@ class Router:
 
         provider = self._main_provider()
         pt = ct = 0
-        try:
-            for delta in provider.forward_stream(
-                forward_messages, **self._main_kwargs(request)
-            ):
-                if "usage" in delta:
-                    u = delta["usage"]
-                    pt = int(u.get("prompt_tokens", 0))
-                    ct = int(u.get("completion_tokens", 0))
-                # Only forward reasoning if the user enabled passthrough.
-                if "reasoning" in delta and not self.settings.main.enable_reasoning:
-                    delta = {k: v for k, v in delta.items() if k != "reasoning"}
-                yield delta
-        except ProviderError as exc:
-            self._log_main(pt, ct, had_images, success=False, error=str(exc), kind=exc.kind)
-            yield {"error": str(exc), "error_kind": exc.kind}
-            return
-        except Exception as exc:  # noqa: BLE001
-            self._log_main(pt, ct, had_images, success=False, error=str(exc), kind="stream_error")
-            yield {"error": f"流式处理失败: {type(exc).__name__}", "error_kind": "stream_error"}
-            return
 
-        self._log_main(pt, ct, had_images, success=True)
+        def _raw_deltas() -> Iterator[dict[str, Any]]:
+            nonlocal pt, ct
+            try:
+                for delta in provider.forward_stream(
+                    forward_messages, **self._main_kwargs(request)
+                ):
+                    if "usage" in delta:
+                        u = delta["usage"]
+                        pt = int(u.get("prompt_tokens", 0))
+                        ct = int(u.get("completion_tokens", 0))
+                    # Only forward reasoning if the user enabled passthrough.
+                    if "reasoning" in delta and not self.settings.main.enable_reasoning:
+                        delta = {k: v for k, v in delta.items() if k != "reasoning"}
+                    yield delta
+            except ProviderError as exc:
+                self._log_main(pt, ct, had_images, success=False, error=str(exc), kind=exc.kind)
+                yield {"error": str(exc), "error_kind": exc.kind}
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._log_main(pt, ct, had_images, success=False, error=str(exc), kind="stream_error")
+                yield {"error": f"流式处理失败: {type(exc).__name__}", "error_kind": "stream_error"}
+                return
+            self._log_main(pt, ct, had_images, success=True)
+
+        # Phase 1: run the main-model delta stream through the pseudo tool-call
+        # guard. Clean content passes through (possibly after a short leading
+        # buffer); a detected pseudo tool-call is replaced with the notice and
+        # further content is suppressed while usage/finish_reason still flow.
+        yield from guard_stream(_raw_deltas(), logger=self.logger)
 
     # ------------------------------------------------------------------
     def _log_main(
@@ -508,8 +590,34 @@ def _reuse_rewritten_messages(
 ) -> list[dict[str, Any]] | None:
     """If a reusable cached visual context exists, inject it before the last
     user turn and return the rewritten messages. Returns None when no reusable
-    context is available (cache miss / never produced one)."""
+    context is available (cache miss / never produced one).
+
+    Kept for backwards compatibility; new call sites prefer
+    :func:`_reuse_rewritten_messages_for_hashes` which enforces the phase 1
+    cross-image pollution guard.
+    """
     context_text = pipeline.reuse_last_context()
+    if context_text is None:
+        return None
+    return pipeline.inject_reused_context(messages, context_text)
+
+
+def _reuse_rewritten_messages_for_hashes(
+    pipeline: VisionPipeline,
+    messages: list[dict[str, Any]],
+    image_hashes: list[str],
+) -> list[dict[str, Any]] | None:
+    """Reuse visual context ONLY if it is bound to ``image_hashes``.
+
+    Phase 1 cross-image pollution guard: when the current turn re-attaches a
+    previously-processed image, we reuse the context bound to those EXACT
+    hashes — never a different image's context. Pass an empty list when the
+    current turn has no image (a pure-text reference to the previous image);
+    in that case the last binding is used. Returns None when no matching bound
+    context exists; the caller must then fail closed (strip + no injection)
+    rather than substituting another image's context.
+    """
+    context_text = pipeline.reuse_context_for_hashes(image_hashes)
     if context_text is None:
         return None
     return pipeline.inject_reused_context(messages, context_text)
