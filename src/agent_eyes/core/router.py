@@ -31,7 +31,12 @@ from ..logs.usage_logger import UsageLogger
 from ..providers.base import ProviderCallResult, ProviderError
 from ..providers.main_provider import make_main_provider
 from ..providers.vision_provider import make_vision_provider
-from ..utils.image import find_image_blocks, resolve_all_images, extract_user_text_from_content
+from ..utils.image import (
+    count_history_images,
+    extract_user_text_from_content,
+    find_image_blocks_in_last_user_message,
+    resolve_all_images,
+)
 
 
 @dataclass
@@ -143,20 +148,22 @@ class Router:
     # ------------------------------------------------------------------
     def run_direct(self, request: dict[str, Any]) -> RoutedResponse:
         from ..core.prompt_presets import get_preset
-        from ..utils.image import find_image_blocks
 
         messages = request.get("messages") or []
         binding = self._binding()
         preset_name = preset_name_for(ROUTE_DIRECT, binding.level)
         system_prompt = get_preset(preset_name)
         user_text = _collect_user_text(messages)
-        had_images = bool(find_image_blocks(messages))
+        # Direct route: only resolve images from the CURRENT turn so stale
+        # history images are not re-fetched on every follow-up. The vision
+        # model is still called either way (direct's defined behavior).
+        had_images = bool(find_image_blocks_in_last_user_message(messages))
 
         # Resolve images if present (direct mode still passes them to vision).
         images = []
         if had_images:
             try:
-                images = resolve_all_images(find_image_blocks(messages))
+                images = resolve_all_images(find_image_blocks_in_last_user_message(messages))
             except Exception as exc:  # noqa: BLE001
                 self._log_vision_direct(0, 0, had_images, binding, success=False,
                                         error=str(exc), kind="image_error")
@@ -198,11 +205,11 @@ class Router:
         preset_name = preset_name_for(ROUTE_DIRECT, binding.level)
         system_prompt = get_preset(preset_name)
         user_text = _collect_user_text(messages)
-        had_images = bool(find_image_blocks(messages))
+        had_images = bool(find_image_blocks_in_last_user_message(messages))
         images = []
         if had_images:
             try:
-                images = resolve_all_images(find_image_blocks(messages))
+                images = resolve_all_images(find_image_blocks_in_last_user_message(messages))
             except Exception as exc:  # noqa: BLE001
                 yield {"error": f"图片处理失败: {type(exc).__name__}", "error_kind": "image_error"}
                 return
@@ -257,7 +264,12 @@ class Router:
 
     def _handle_to_main(self, request: dict[str, Any]) -> RoutedResponse:
         messages = request.get("messages") or []
-        had_images = bool(find_image_blocks(messages))
+        # Multi-turn fix: a vision call is driven by NEW images in the CURRENT
+        # turn only. Images left over in history must NOT re-trigger the vision
+        # model on every follow-up text question.
+        new_image_blocks = find_image_blocks_in_last_user_message(messages)
+        had_images = bool(new_image_blocks)
+        history_images = count_history_images(messages)
         model = str(request.get("model") or self.settings.local_model)
 
         if had_images:
@@ -274,6 +286,21 @@ class Router:
                 )
             forward_messages = vres.rewritten_messages
             vision_used = vres.packet is not None
+        elif history_images > 0 and _user_references_previous_image(
+            _collect_user_text(messages)
+        ):
+            # No new image, but the user explicitly points back at the previous
+            # image: reuse the cached visual context as text for the main model.
+            # This does NOT call the vision model again.
+            reused = _reuse_rewritten_messages(self.pipeline, messages)
+            if reused is not None:
+                forward_messages = reused
+                vision_used = False
+            else:
+                # No reusable context available (cache evicted / disabled):
+                # fall back to plain text — do NOT call the vision model.
+                forward_messages = messages
+                vision_used = False
         else:
             forward_messages = messages
             vision_used = False
@@ -328,7 +355,10 @@ class Router:
         self, request: dict[str, Any]
     ) -> Iterator[dict[str, Any]]:
         messages = request.get("messages") or []
-        had_images = bool(find_image_blocks(messages))
+        # Multi-turn fix: only NEW images in the current turn trigger vision.
+        new_image_blocks = find_image_blocks_in_last_user_message(messages)
+        had_images = bool(new_image_blocks)
+        history_images = count_history_images(messages)
         progress_on = self.settings.progress_mode != "off"
 
         def emit_progress(msg: str):
@@ -351,6 +381,18 @@ class Router:
                 yield {"error": vres.error, "error_kind": vres.error_kind or "provider_error"}
                 return
             forward_messages = vres.rewritten_messages
+        elif history_images > 0 and _user_references_previous_image(
+            _collect_user_text(messages)
+        ):
+            # No new image, but the user references the previous one: reuse the
+            # cached visual context as text. No vision model call, no re-resolve.
+            reused = _reuse_rewritten_messages(self.pipeline, messages)
+            if reused is not None:
+                if progress_on:
+                    yield {"progress": "[Agent Eyes] 本轮未检测到新图片，正在复用上一张图片的视觉上下文……"}
+                forward_messages = reused
+            else:
+                forward_messages = messages
         else:
             forward_messages = messages
 
@@ -421,6 +463,40 @@ def _collect_user_text(messages: list[dict[str, Any]]) -> str:
         if isinstance(msg, dict) and msg.get("role") == "user":
             return extract_user_text_from_content(msg.get("content"))
     return ""
+
+
+# Phrases that signal the user is explicitly pointing back at the previous
+# image. Used ONLY to decide whether to reuse the cached visual context for a
+# no-new-image turn — never to trigger a fresh vision call.
+_IMAGE_REFERENCE_HINTS = (
+    "这张图", "这张图片", "这一张图", "这个图", "这图",
+    "上一张", "上一张图", "上一张图片", "上一图",
+    "刚才那张", "刚才那张图", "刚才的图", "刚才那张图片",
+    "之前那张", "之前那张图", "之前的图",
+    "前一张", "前一张图",
+    "上图", "此图", "该图",
+    "图片里", "图片中", "图里", "图中",
+    "图里的", "图中的", "图片里的", "图片中的",
+)
+
+
+def _user_references_previous_image(user_text: str) -> bool:
+    """True iff the latest user text explicitly points at the previous image."""
+    if not user_text:
+        return False
+    return any(hint in user_text for hint in _IMAGE_REFERENCE_HINTS)
+
+
+def _reuse_rewritten_messages(
+    pipeline: VisionPipeline, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """If a reusable cached visual context exists, inject it before the last
+    user turn and return the rewritten messages. Returns None when no reusable
+    context is available (cache miss / never produced one)."""
+    context_text = pipeline.reuse_last_context()
+    if context_text is None:
+        return None
+    return pipeline.inject_reused_context(messages, context_text)
 
 
 # ---------------------------------------------------------------------------

@@ -127,7 +127,19 @@ def _replace_images_with_context(
             msg = {**msg, "content": new_content}
         out.append(msg)
 
-    # Inject the context as a system message just before the final user turn.
+    return _inject_context_before_last_user(out, context_text)
+
+
+def _inject_context_before_last_user(
+    messages: list[dict[str, Any]],
+    context_text: str,
+) -> list[dict[str, Any]]:
+    """Insert ``context_text`` as a system message just before the final user
+    turn. Returns a new list; does not mutate the input. Used both by the fresh
+    vision path (after stripping images) and by the multi-turn reuse path
+    (where the current turn has no images to strip).
+    """
+    out = list(messages)
     ctx_msg = {"role": "system", "content": context_text}
     last_user_idx = -1
     for i in range(len(out) - 1, -1, -1):
@@ -157,6 +169,11 @@ class VisionPipeline:
             enabled=settings.cache_enabled, max_entries=settings.cache_max_entries
         )
         self.privacy = PrivacyGate(settings)
+        # Remember the hashes of the most-recently-produced visual context so a
+        # later no-image turn that explicitly references "this image" can reuse
+        # the cached context WITHOUT re-calling the vision model (spec fix:
+        # multi-turn stale image routing).
+        self.last_image_hashes: list[str] = []
 
     # ------------------------------------------------------------------
     def binding(self) -> VisionLevelBinding:
@@ -183,7 +200,7 @@ class VisionPipeline:
 
         # --- Resolve images (may raise -> caught here) ---
         if progress:
-            progress("[Agent Eyes] 已检测到图片，正在生成视觉上下文……")
+            progress("[Agent Eyes] 已检测到本轮新图片，正在生成视觉上下文……")
         try:
             refs = resolve_all_images(blocks)
         except ImageFetchError as exc:
@@ -200,6 +217,7 @@ class VisionPipeline:
         if cached is not None:
             result.used_cache = True
             result.packet = cached
+            self.last_image_hashes = list(image_hashes)
             result.rewritten_messages = _replace_images_with_context(
                 messages, _format_packet_for_main_model(cached)
             )
@@ -233,6 +251,7 @@ class VisionPipeline:
             result.error_kind = EK_SUCCESS if not parse_res.partial else parse_res.error_kind
             result.overreach_blocked = parse_res.overreach_cleaned
             self.cache.put(image_hashes, packet)
+            self.last_image_hashes = list(image_hashes)
             result.rewritten_messages = _replace_images_with_context(
                 messages, _format_packet_for_main_model(packet)
             )
@@ -296,6 +315,37 @@ class VisionPipeline:
             return str(exc)
         except Exception as exc:  # noqa: BLE001
             return f"视觉模型调用失败: {type(exc).__name__}: {exc}"
+
+    # ------------------------------------------------------------------
+    # Multi-turn reuse: when the current turn has NO new image but the user
+    # explicitly references the previous image, reuse the last visual context
+    # as plain text for the main model. This NEVER calls the vision model.
+    # ------------------------------------------------------------------
+    def reuse_last_context(self) -> str | None:
+        """Return the formatted last visual context if it is still cached.
+
+        Returns None when there is no remembered image hash or the cache no
+        longer holds it (e.g. cache disabled / evicted). Reusing the context
+        does NOT call the vision model — it only reads the cached packet.
+        """
+        if not self.last_image_hashes:
+            return None
+        packet = self.cache.get(list(self.last_image_hashes))
+        if packet is None:
+            return None
+        return _format_packet_for_main_model(packet)
+
+    def inject_reused_context(
+        self, messages: list[dict[str, Any]], context_text: str
+    ) -> list[dict[str, Any]]:
+        """Inject a reused visual-context block before the last user message.
+
+        Unlike :func:`_replace_images_with_context` this does NOT strip image
+        blocks — the current turn has none by construction. It only inserts the
+        context as a system message adjacent to the user's question so the main
+        model can ground its answer on the earlier image's evidence.
+        """
+        return _inject_context_before_last_user(messages, context_text)
 
     # ------------------------------------------------------------------
     def _log_vision(

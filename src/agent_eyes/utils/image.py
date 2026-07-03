@@ -68,6 +68,28 @@ def extract_user_text_from_content(content: Any) -> str:
     return ""
 
 
+def _image_blocks_in_content(content: Any) -> list[dict]:
+    """Return the image_url blocks inside a single message content (str/list)."""
+    found: list[dict] = []
+    if not isinstance(content, list):
+        return found
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype not in ("image_url", "image"):
+            continue
+        iu = block.get("image_url")
+        url: str | None = None
+        if isinstance(iu, dict):
+            url = iu.get("url")
+        elif isinstance(iu, str):
+            url = iu
+        if url:
+            found.append({"type": "image_url", "image_url": {"url": url}})
+    return found
+
+
 def find_image_blocks(messages: list[dict]) -> list[dict]:
     """Return every image_url block found anywhere in messages.
 
@@ -75,32 +97,65 @@ def find_image_blocks(messages: list[dict]) -> list[dict]:
       - {"type": "image_url", "image_url": {"url": "..."}}
       - {"type": "image", "image_url": {"url": "..."}}
       - {"type": "image_url", "image_url": "..."}  (some clients)
+
+    Note: this scans the WHOLE history. For multi-turn routing you almost
+    always want :func:`find_image_blocks_in_last_user_message` instead, so
+    that images sent in earlier turns do not re-trigger the vision model.
     """
     found: list[dict] = []
     for msg in messages or []:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, list):
+        if not isinstance(msg, dict):
             continue
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype not in ("image_url", "image"):
-                continue
-            iu = block.get("image_url")
-            url: str | None = None
-            if isinstance(iu, dict):
-                url = iu.get("url")
-            elif isinstance(iu, str):
-                url = iu
-            if url:
-                # Re-normalize to the canonical image_url shape.
-                found.append({"type": "image_url", "image_url": {"url": url}})
+        found.extend(_image_blocks_in_content(msg.get("content")))
     return found
+
+
+def find_image_blocks_in_last_user_message(messages: list[dict]) -> list[dict]:
+    """Return image_url blocks from ONLY the last user message.
+
+    This is the multi-turn-correct detector: a vision call should happen only
+    when the *current* turn actually uploads a new image, not because some
+    earlier turn did. ZCode (and most clients) re-send the full history every
+    request, so scanning the whole ``messages`` would wrongly classify every
+    follow-up text question as an image request.
+    """
+    for msg in reversed(messages or []):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            return _image_blocks_in_content(msg.get("content"))
+    return []
+
+
+def count_history_images(messages: list[dict]) -> int:
+    """Count image_url blocks in history, EXCLUDING the last user message.
+
+    Used together with :func:`find_image_blocks_in_last_user_message` to tell
+    the three routing states apart:
+      - new_images   = len(find_image_blocks_in_last_user_message(messages))
+      - history_images = count_history_images(messages)
+    """
+    # Find the index of the last user message; everything before it is history.
+    last_user_idx = -1
+    for i in range(len(messages or []) - 1, -1, -1):
+        msg = messages[i]
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user_idx = i
+            break
+    count = 0
+    for i, msg in enumerate(messages or []):
+        if i == last_user_idx:
+            continue
+        if isinstance(msg, dict):
+            count += len(_image_blocks_in_content(msg.get("content")))
+    return count
 
 
 def messages_have_images(messages: list[dict]) -> bool:
     return bool(find_image_blocks(messages))
+
+
+def last_user_message_has_new_images(messages: list[dict]) -> bool:
+    """True iff the current turn's last user message uploads a new image."""
+    return bool(find_image_blocks_in_last_user_message(messages))
 
 
 def _resolve_data_url(url: str) -> ImageRef | None:
