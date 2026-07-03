@@ -19,7 +19,9 @@ from typing import Any, Iterator
 from ..config.settings import Settings
 from ..core.cost import CallCost, CostTracker
 from ..core.privacy import PrivacyGate
+from ..core.history_clean import clean_history_for_main_model
 from ..core.tool_guard import (
+    _NO_TOOLS_CONSTRAINT,
     guard_content,
     guard_stream,
     messages_contain_tool_results,
@@ -114,6 +116,70 @@ class Router:
             kw["max_tokens"] = request["max_tokens"]
         return kw
 
+    def _prepare_main_messages(
+        self,
+        forward_messages: list[dict[str, Any]],
+        original_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Finalize the messages list sent to the main model.
+
+        Two phase-1 hardening steps applied here (problem 1 stage A + problem 2):
+
+          1. **History cleaning**: strip old ``[Agent Eyes]`` progress hints,
+             OLD injected visual-context blocks, old pseudo tool-call text, and
+             tool/function role messages from the history so they cannot
+             contaminate the current turn or re-induce tool calls. The fresh
+             visual-context block for the CURRENT turn (already injected by the
+             pipeline into ``forward_messages``) is preserved — the cleaner only
+             drops OLD context blocks, and the fresh one is inserted AFTER
+             cleaning in the pipeline's rewrite path. When the pipeline did a
+             plain-text forward (no rewrite), we clean the raw history here.
+
+          2. **No-tools constraint**: inject a short system message telling the
+             main model it cannot call tools, so a plain-text model does not
+             hallucinate tool-call protocols in the first place. Injected only
+             once, at the very front, so it cannot be mistaken for user content.
+
+        ``original_messages`` is the raw pre-routing message list, used to
+        detect whether the history carries tool-result messages (a strong
+        agent-context signal that makes the constraint especially important).
+        """
+        cleaned = clean_history_for_main_model(forward_messages)
+        needs_constraint = (
+            messages_contain_tool_results(original_messages)
+            or self._history_has_tool_protocol(original_messages)
+        )
+        if needs_constraint or self.settings.tool_guard_constraint:
+            # Prepend the constraint as a LEADING system message, separate from
+            # any visual-context system block (which must keep its header intact
+            # so the history cleaner can still recognize it next turn). Prepend
+            # so it frames the whole conversation and is not drowned by history.
+            cleaned = [{"role": "system", "content": _NO_TOOLS_CONSTRAINT}] + cleaned
+        return cleaned
+
+    @staticmethod
+    def _history_has_tool_protocol(messages: list[dict[str, Any]]) -> bool:
+        """Cheap check: does any assistant turn's text carry a tool-call
+        protocol fragment? If so, the no-tools constraint is warranted even
+        without structured tool-result messages."""
+        from ..core.tool_guard import detect_pseudo_tool_call
+
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role") or "") != "assistant":
+                continue
+            content = m.get("content")
+            text = content if isinstance(content, str) else None
+            if isinstance(content, list):
+                text = "\n".join(
+                    b.get("text", "") for b in content
+                    if isinstance(b, dict) and b.get("type") in ("text", "output_text")
+                )
+            if text and detect_pseudo_tool_call(text).blocked:
+                return True
+        return False
+
     # ------------------------------------------------------------------
     # Explicit routing (dual-route spec section 2).
     # ------------------------------------------------------------------
@@ -198,8 +264,13 @@ class Router:
         # output is the user-facing answer as-is. Only log + wrap.
         self._log_vision_direct(res.prompt_tokens, res.completion_tokens, had_images,
                                 binding, success=True)
+        # Phase 1: even the direct route passes through the tool-call guard so a
+        # vision model that hallucinates a tool-call protocol never leaks raw.
+        safe_content, blocked = guard_content(res.content or "")
+        if blocked:
+            self.logger.debug("pseudo_tool_call_blocked route=vision_direct")
         return RoutedResponse(
-            content=res.content,
+            content=safe_content,
             reasoning=None,  # direct mode does not surface reasoning
             usage=res.usage,
             finish_reason=res.finish_reason,
@@ -227,28 +298,40 @@ class Router:
                 return
 
         progress_on = self.settings.progress_mode != "off"
-        if progress_on and had_images:
+        # Phase 1 problem 3: early stage hint so the direct route is never silent.
+        if progress_on:
             yield {"progress": "[Agent Eyes] 直返模式：视觉模型直接回答中……"}
 
         provider = self._vision_provider()
         pt = ct = 0
-        try:
-            for delta in provider.stream(
-                provider.build_vision_messages(system_prompt, user_text, images, binding),
-                max_tokens=binding.max_vision_output,
-                temperature=binding.temperature,
-            ):
-                if "usage" in delta:
-                    u = delta["usage"]
-                    pt = int(u.get("prompt_tokens", 0))
-                    ct = int(u.get("completion_tokens", 0))
-                yield delta
-        except ProviderError as exc:
-            self._log_vision_direct(pt, ct, had_images, binding, success=False,
-                                    error=str(exc), kind=exc.kind)
-            yield {"error": str(exc), "error_kind": exc.kind}
-            return
-        self._log_vision_direct(pt, ct, had_images, binding, success=True)
+
+        def _raw_deltas() -> Iterator[dict[str, Any]]:
+            try:
+                for delta in provider.stream(
+                    provider.build_vision_messages(system_prompt, user_text, images, binding),
+                    max_tokens=binding.max_vision_output,
+                    temperature=binding.temperature,
+                ):
+                    if "usage" in delta:
+                        u = delta["usage"]
+                        pt = int(u.get("prompt_tokens", 0))
+                        ct = int(u.get("completion_tokens", 0))
+                    yield delta
+            except ProviderError as exc:
+                self._log_vision_direct(pt, ct, had_images, binding, success=False,
+                                        error=str(exc), kind=exc.kind)
+                yield {"error": str(exc), "error_kind": exc.kind}
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._log_vision_direct(pt, ct, had_images, binding, success=False,
+                                        error=str(exc), kind="stream_error")
+                yield {"error": f"视觉模型流式失败: {type(exc).__name__}", "error_kind": "stream_error"}
+                return
+            self._log_vision_direct(pt, ct, had_images, binding, success=True)
+
+        # Phase 1: even the direct route passes through the tool-call guard so a
+        # vision model that hallucinates a tool-call protocol never leaks raw.
+        yield from guard_stream(_raw_deltas(), logger=self.logger)
 
     def _log_vision_direct(self, pt, ct, had_images, binding, success, error="", kind=""):
         cost_cny = self.cost.estimate("vision", pt, ct)
@@ -363,7 +446,8 @@ class Router:
 
         provider = self._main_provider()
         try:
-            res = provider.forward(forward_messages, **self._main_kwargs(request))
+            final_messages = self._prepare_main_messages(forward_messages, messages)
+            res = provider.forward(final_messages, **self._main_kwargs(request))
         except ProviderError as exc:
             self._log_main(0, 0, had_images, success=False, error=str(exc), kind=exc.kind)
             return RoutedResponse(
@@ -421,6 +505,13 @@ class Router:
         progress_on = self.settings.progress_mode != "off"
         had_images = False
 
+        # Phase 1 problem 3: emit an EARLY stage hint so the user never stares
+        # at a silent screen for tens of seconds while we classify images /
+        # build the pipeline. This is the first thing yielded, before any model
+        # call, so the client shows activity immediately on the first turn.
+        if progress_on:
+            yield {"progress": "[Agent Eyes] 已收到请求，正在判断路由……"}
+
         # Classify with fail-closed semantics (see _handle_to_main).
         cls = self.pipeline.classify_last_user_images(last_user_blocks)
         if cls.fetch_error:
@@ -461,7 +552,7 @@ class Router:
             )
             if reused is not None:
                 if progress_on:
-                    yield {"progress": "[Agent Eyes] 本轮未检测到新图片，正在复用上一张图片的视觉上下文……"}
+                    yield {"progress": "[Agent Eyes] 已复用缓存视觉上下文，正在请求主模型……"}
                 forward_messages = reused
             else:
                 forward_messages = self.pipeline.strip_images(messages)
@@ -471,7 +562,7 @@ class Router:
             reused = _reuse_rewritten_messages_for_hashes(self.pipeline, messages, [])
             if reused is not None:
                 if progress_on:
-                    yield {"progress": "[Agent Eyes] 本轮未检测到新图片，正在复用上一张图片的视觉上下文……"}
+                    yield {"progress": "[Agent Eyes] 已复用缓存视觉上下文，正在请求主模型……"}
                 forward_messages = reused
             else:
                 forward_messages = (
@@ -481,6 +572,8 @@ class Router:
         else:
             # Plain text (or stale re-attached image with no reference): strip
             # any re-attached image blocks and forward as plain text.
+            if progress_on:
+                yield {"progress": "[Agent Eyes] 已进入纯文本模式，正在请求主模型……"}
             forward_messages = (
                 self.pipeline.strip_images(messages)
                 if last_user_blocks else messages
@@ -493,7 +586,7 @@ class Router:
             nonlocal pt, ct
             try:
                 for delta in provider.forward_stream(
-                    forward_messages, **self._main_kwargs(request)
+                    final_messages, **self._main_kwargs(request)
                 ):
                     if "usage" in delta:
                         u = delta["usage"]
@@ -512,6 +605,10 @@ class Router:
                 yield {"error": f"流式处理失败: {type(exc).__name__}", "error_kind": "stream_error"}
                 return
             self._log_main(pt, ct, had_images, success=True)
+
+        # Phase 1: clean the history + inject the no-tools constraint before the
+        # main model sees it (problem 1 stage A + problem 2).
+        final_messages = self._prepare_main_messages(forward_messages, messages)
 
         # Phase 1: run the main-model delta stream through the pseudo tool-call
         # guard. Clean content passes through (possibly after a short leading

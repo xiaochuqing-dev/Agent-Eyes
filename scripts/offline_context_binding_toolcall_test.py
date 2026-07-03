@@ -412,7 +412,7 @@ def test_scenario_7_pseudo_tool_call_nonstream():
     R.check("无错误", resp.error is None, str(resp.error))
     R.check("未泄漏<tool_call>", "<tool_call>" not in (resp.content or ""), resp.content or "")
     R.check("未泄漏WebSearch协议", 'name="WebSearch"' not in (resp.content or ""), resp.content or "")
-    R.check("含熔断说明", "不提供真实工具调用" in (resp.content or ""), resp.content or "")
+    R.check("含熔断说明", "当前模式不支持工具调用" in (resp.content or ""), resp.content or "")
 
 
 # ---------------------------------------------------------------------------
@@ -428,7 +428,7 @@ def test_scenario_8_pseudo_tool_call_stream():
     joined = "".join(c.get("content", "") for c in chunks if "content" in c)
     R.check("未泄漏<function_calls>", "<function_calls>" not in joined, joined[:200])
     R.check("未泄漏<invoke", "<invoke" not in joined, joined[:200])
-    R.check("含熔断说明", "不提供真实工具调用" in joined, joined[:200])
+    R.check("含熔断说明", "当前模式不支持工具调用" in joined, joined[:200])
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +444,7 @@ def test_scenario_9_no_false_positive():
     resp = router.handle({"model": "agent-eyes-main-vision",
                           "messages": [_user_text_msg("怎么搜东西")]})
     R.check("原样返回", resp.content == clean, (resp.content or "")[:120])
-    R.check("未被熔断", "不提供真实工具调用" not in (resp.content or ""))
+    R.check("未被熔断", "当前模式不支持工具调用" not in (resp.content or ""))
 
     # Stream variant: a longer clean answer that fills the buffer.
     long_clean = "你可以用 WebSearch 工具搜索，也可以用 bash 运行命令。" * 30
@@ -454,7 +454,7 @@ def test_scenario_9_no_false_positive():
          "messages": [_user_text_msg("详细说说")]}))
     joined = "".join(c.get("content", "") for c in chunks if "content" in c)
     R.check("流式原样返回(含WebSearch/bash)", "WebSearch" in joined and "bash" in joined, joined[:120])
-    R.check("流式未被熔断", "不提供真实工具调用" not in joined, joined[:120])
+    R.check("流式未被熔断", "当前模式不支持工具调用" not in joined, joined[:120])
 
 
 # ---------------------------------------------------------------------------

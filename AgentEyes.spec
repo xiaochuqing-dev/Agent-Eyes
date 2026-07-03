@@ -31,6 +31,12 @@ hiddenimports = [
     "agent_eyes.gui.app",
     "agent_eyes.cli.commands",
     "agent_eyes.gateway.openai_gateway",
+    # core modules imported through the router/gateway chain (explicit so
+    # PyInstaller's static analysis never misses them under partial imports).
+    "agent_eyes.core.router",
+    "agent_eyes.core.tool_guard",
+    "agent_eyes.core.history_clean",
+    "agent_eyes.core.vision_pipeline",
     # uvicorn workers / protocol modules (imported dynamically).
     "uvicorn",
     "uvicorn.logging",

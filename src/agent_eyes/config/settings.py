@@ -148,6 +148,12 @@ class Settings:
     cache_enabled: bool = True
     cache_max_entries: int = 64
 
+    # --- Phase 1 stability: tool-call hardening + context safety ---
+    # When True, always prepend the no-tools constraint system message to the
+    # main model so a plain-text model does not hallucinate tool-call protocols.
+    # Default True: cheap insurance, never hurts a plain-text answer.
+    tool_guard_constraint: bool = True
+
     # ------------------------------------------------------------------
     # (De)serialization
     # ------------------------------------------------------------------

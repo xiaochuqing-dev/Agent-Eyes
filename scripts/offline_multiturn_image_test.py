@@ -354,7 +354,11 @@ def test_scenario_6_stream_plain_text_no_vision_progress():
 
     R.check("vision调用次数未增加", _vision_called(vh) == v1, f"t1={v1} t2={_vision_called(vh)}")
     progress_chunks = [c for c in chunks if "progress" in c]
-    vision_progress = [c for c in progress_chunks if "Agent Eyes" in c.get("progress", "")]
+    # Phase 1 fix: plain-text turns DO get early route/text stage hints (problem
+    # 3 first-turn feedback), but must NOT get any VISION-stage hint (no vision
+    # call, no cache reuse, no image detection).
+    vision_progress = [c for c in progress_chunks
+                       if any(k in c.get("progress", "") for k in ("视觉", "图片", "缓存视觉", "复用缓存视觉", "已检测到新图片"))]
     R.check("无视觉阶段进度提示", len(vision_progress) == 0,
             f"出现 {len(vision_progress)} 条: {vision_progress}")
     R.check("有内容输出", any("content" in c for c in chunks))
@@ -490,7 +494,9 @@ def test_scenario_10_stream_zcode_reattaches_old_image():
 
     R.check("vision调用次数未增加", _vision_called(vh) == v1,
             f"t1={v1} t2={_vision_called(vh)}")
-    vision_progress = [c for c in chunks if "progress" in c and "Agent Eyes" in c.get("progress", "")]
+    # Phase 1 fix: plain-text turns get route/text stage hints but NO vision hint.
+    vision_progress = [c for c in chunks if "progress" in c
+                       and any(k in c.get("progress", "") for k in ("视觉", "图片", "缓存视觉", "已检测到新图片"))]
     R.check("无视觉阶段进度提示", len(vision_progress) == 0,
             f"出现 {len(vision_progress)} 条: {vision_progress}")
     R.check("有内容输出", any("content" in c for c in chunks))
