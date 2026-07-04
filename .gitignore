@@ -11,6 +11,7 @@ dist/
 .venv/
 venv/
 env/
+.worktrees/
 
 # Agent Eyes local secrets & runtime data
 # IMPORTANT: config.toml may contain API Keys — never commit it.
