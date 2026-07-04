@@ -16,8 +16,9 @@ safety fixes (see agent_eyes_phase1_context_binding_toolcall_guard.txt):
     8. stream: <tool_call> output -> blocked, notice emitted, raw suppressed
     9. clean prose mentioning "WebSearch"/"bash" -> NOT blocked (no false pos.)
 
-Plus input hardening:
-   10. request carries tools/tool_choice -> stripped, never forwarded to main
+Plus tool-field handling:
+   10. request carries tools/tool_choice -> FORWARDED to main (default mode
+       preserves real tool capability); stripped only in disabled mode
 
 Run:
     python scripts/offline_context_binding_toolcall_test.py
@@ -410,9 +411,10 @@ def test_scenario_7_pseudo_tool_call_nonstream():
                           "messages": [_user_text_msg("搜一下天气")]})
     R.check("main被调用", _main_called(mh) == 1)
     R.check("无错误", resp.error is None, str(resp.error))
-    R.check("未泄漏<tool_call>", "<tool_call>" not in (resp.content or ""), resp.content or "")
-    R.check("未泄漏WebSearch协议", 'name="WebSearch"' not in (resp.content or ""), resp.content or "")
-    R.check("含熔断说明", "当前模式不支持工具调用" in (resp.content or ""), resp.content or "")
+    # The fake payload must be gone; a notice must be present.
+    R.check("未泄漏WebSearch协议负载", 'name="WebSearch"' not in (resp.content or ""), resp.content or "")
+    R.check("未泄漏</tool_call>", "</tool_call>" not in (resp.content or ""), resp.content or "")
+    R.check("含熔断说明", "检测到模型试图" in (resp.content or ""), resp.content or "")
 
 
 # ---------------------------------------------------------------------------
@@ -428,7 +430,7 @@ def test_scenario_8_pseudo_tool_call_stream():
     joined = "".join(c.get("content", "") for c in chunks if "content" in c)
     R.check("未泄漏<function_calls>", "<function_calls>" not in joined, joined[:200])
     R.check("未泄漏<invoke", "<invoke" not in joined, joined[:200])
-    R.check("含熔断说明", "当前模式不支持工具调用" in joined, joined[:200])
+    R.check("含熔断说明", "检测到模型试图" in joined, joined[:200])
 
 
 # ---------------------------------------------------------------------------
@@ -458,10 +460,12 @@ def test_scenario_9_no_false_positive():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 10 (input hardening): request carries tools/tool_choice -> stripped
+# Scenario 10 (tool passthrough): request carries tools/tool_choice ->
+# FORWARDED to the main model in the default (block_fake_text_only) mode so
+# agent clients keep their tool-calling capability.
 # ---------------------------------------------------------------------------
-def test_scenario_10_strip_tool_fields():
-    print("[场景10] 请求携带 tools/tool_choice：剥离后不转发给主模型")
+def test_scenario_10_tool_fields_passthrough():
+    print("[场景10] 请求携带 tools/tool_choice：默认模式透传给主模型（不剥离）")
     router, vh, mh = _make_router(main_text="纯文本回答。")
     body = {
         "model": "agent-eyes-main-vision",
@@ -473,12 +477,24 @@ def test_scenario_10_strip_tool_fields():
     resp = router.handle(body)
     R.check("无错误", resp.error is None, str(resp.error))
     R.check("main被调用", _main_called(mh) == 1)
-    # The forwarded kwargs must NOT contain tools/tool_choice.
+    # The forwarded kwargs MUST contain tools/tool_choice/parallel_tool_calls
+    # (default block_fake_text_only mode preserves real tool fields).
     kw = mh["p"].last_kwargs or {}
-    R.check("kwargs无tools", "tools" not in kw, str(kw))
-    R.check("kwargs无tool_choice", "tool_choice" not in kw, str(kw))
-    # And the forwarded payload (messages) must not carry tool fields either.
-    R.check("未转发parallel_tool_calls", "parallel_tool_calls" not in kw, str(kw))
+    R.check("kwargs含tools", "tools" in kw, str(kw))
+    R.check("kwargs含tool_choice", "tool_choice" in kw, str(kw))
+    R.check("kwargs含parallel_tool_calls", "parallel_tool_calls" in kw, str(kw))
+    # And in disabled mode they ARE stripped.
+    router2, vh2, mh2 = _make_router(main_text="纯文本回答。")
+    router2.settings.tool_mode = "disabled"
+    router2.handle({
+        "model": "agent-eyes-main-vision",
+        "messages": [_user_text_msg("你好")],
+        "tools": [{"type": "function", "function": {"name": "WebSearch", "parameters": {}}}],
+        "tool_choice": "auto",
+    })
+    kw2 = mh2["p"].last_kwargs or {}
+    R.check("disabled模式kwargs无tools", "tools" not in kw2, str(kw2))
+    R.check("disabled模式kwargs无tool_choice", "tool_choice" not in kw2, str(kw2))
 
 
 def main() -> int:
@@ -502,7 +518,7 @@ def main() -> int:
     print()
     test_scenario_9_no_false_positive()
     print()
-    test_scenario_10_strip_tool_fields()
+    test_scenario_10_tool_fields_passthrough()
     # cleanup temp log
     p = Path(__file__).resolve().parent / "_offline_ctx_guard_usage.jsonl"
     if p.exists():

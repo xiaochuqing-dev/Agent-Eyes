@@ -210,9 +210,9 @@ def test_1_midstream_tool_call_blocked():
     chunks = list(router.handle_stream(
         {"model": "agent-eyes-main-vision", "stream": True, "messages": [_user_text("列出文件")]}))
     joined = "".join(c.get("content", "") for c in chunks if "content" in c)
-    R.check("未泄漏<tool_call>", "<tool_call" not in joined, joined[-200:])
     R.check("未泄漏name=List", 'name="List"' not in joined, joined[-200:])
-    R.check("含熔断说明", "当前模式不支持工具调用" in joined, joined[-200:])
+    R.check("未泄漏</tool_call>", "</tool_call>" not in joined, joined[-200:])
+    R.check("含熔断说明", "检测到模型试图" in joined, joined[-200:])
     # The clean prose was flushed BEFORE the tool-call arrived, so it stays.
     R.check("干净文字保留", "正常" in joined)
 
@@ -223,24 +223,33 @@ def test_2_split_tag_across_deltas():
     chunks = list(router.handle_stream(
         {"model": "agent-eyes-main-vision", "stream": True, "messages": [_user_text("搜索")]}))
     joined = "".join(c.get("content", "") for c in chunks if "content" in c)
-    R.check("未泄漏<tool_call>", "<tool_call" not in joined, joined[-200:])
+    R.check("未泄漏</tool_call>", "</tool_call>" not in joined, joined[-200:])
     R.check("未泄漏WebSearch", 'name="WebSearch"' not in joined, joined[-200:])
-    R.check("含熔断说明", "当前模式不支持工具调用" in joined, joined[-200:])
+    R.check("含熔断说明", "检测到模型试图" in joined, joined[-200:])
 
 
-def test_3_no_tools_constraint_injected():
-    print("[测试3] 主模型收到 no-tools 约束系统消息（前置）")
+def test_3_no_tools_constraint_only_in_disabled():
+    print("[测试3] 默认(block_fake_text_only)不注入 no-tools 约束；disabled 才注入")
+    # Default mode: NO no-tools constraint (real tool capability preserved).
     router, vh, mh = _make_router(main_text="纯文本回答。")
     router.handle({"model": "agent-eyes-main-vision", "messages": [_user_text("你好")]})
     msgs = mh["p"].last_messages
     first = msgs[0] if msgs else {}
-    R.check("首条是system", first.get("role") == "system", str(first)[:80])
-    R.check("约束含不支持工具调用", "不支持工具调用" in str(first.get("content", "")), str(first)[:80])
-    R.check("约束含禁止invoke", "invoke" in str(first.get("content", "")))
+    R.check("默认首条非no-tools约束", "不支持工具调用" not in str(first.get("content", "")),
+            str(first)[:80])
+    # Disabled mode: constraint IS injected as a leading system message.
+    router2, vh2, mh2 = _make_router(main_text="纯文本回答。")
+    router2.settings.tool_mode = "disabled"
+    router2.handle({"model": "agent-eyes-main-vision", "messages": [_user_text("你好")]})
+    msgs2 = mh2["p"].last_messages
+    first2 = msgs2[0] if msgs2 else {}
+    R.check("disabled首条是system", first2.get("role") == "system", str(first2)[:80])
+    R.check("disabled约束含不支持工具调用", "不支持工具调用" in str(first2.get("content", "")), str(first2)[:80])
+    R.check("disabled约束含禁止invoke", "invoke" in str(first2.get("content", "")))
 
 
-def test_4_history_tool_protocol_triggers_constraint():
-    print("[测试4] 历史含旧伪工具调用文本 -> 约束仍注入")
+def test_4_history_tool_protocol_no_constraint_by_default():
+    print("[测试4] 历史含旧伪工具调用文本 -> 默认模式不注入约束(disabled才注入)")
     router, vh, mh = _make_router(main_text="继续。")
     history = [
         _user_text("列出文件"),
@@ -249,8 +258,12 @@ def test_4_history_tool_protocol_triggers_constraint():
     ]
     router.handle({"model": "agent-eyes-main-vision", "messages": history})
     msgs = mh["p"].last_messages
-    first = msgs[0] if msgs else {}
-    R.check("约束已注入", "不支持工具调用" in str(first.get("content", "")), str(first)[:80])
+    # Default mode: must NOT inject the no-tools constraint.
+    has_constraint = any(
+        "不支持工具调用" in str(m.get("content", ""))
+        for m in msgs if m.get("role") == "system"
+    )
+    R.check("默认模式未注入约束", not has_constraint, "默认模式不应注入 no-tools 约束")
 
 
 def test_5_attribute_name_fragments_blocked():
@@ -336,8 +349,8 @@ def test_9_old_pseudo_toolcall_scrubbed():
     R.check("assistant轮次保留(角色)", any(m.get("role") == "assistant" for m in cleaned))
 
 
-def test_10_tool_function_messages_dropped():
-    print("[测试10] tool/function 角色消息被丢弃")
+def test_10_tool_function_messages_dropped_in_disabled():
+    print("[测试10] disabled 模式：tool/function 角色消息被丢弃，assistant tool_calls 被剥离")
     from agent_eyes.core.history_clean import clean_history_for_main_model
     msgs = [
         _user_text("x"),
@@ -346,12 +359,20 @@ def test_10_tool_function_messages_dropped():
         {"role": "function", "content": "r2"},
         _user_text("继续"),
     ]
-    cleaned = clean_history_for_main_model(msgs)
+    cleaned = clean_history_for_main_model(msgs, tool_mode="disabled")
     roles = [m.get("role") for m in cleaned if isinstance(m, dict)]
-    R.check("无tool角色", "tool" not in roles, str(roles))
-    R.check("无function角色", "function" not in roles, str(roles))
+    R.check("disabled无tool角色", "tool" not in roles, str(roles))
+    R.check("disabled无function角色", "function" not in roles, str(roles))
     asst = [m for m in cleaned if m.get("role") == "assistant"]
-    R.check("assistant的tool_calls字段被剥离", all("tool_calls" not in m for m in asst))
+    R.check("disabled的assistant的tool_calls字段被剥离", all("tool_calls" not in m for m in asst))
+
+    # Default (block_fake_text_only) mode: tool history is PRESERVED.
+    cleaned_def = clean_history_for_main_model(msgs, tool_mode="block_fake_text_only")
+    roles_def = [m.get("role") for m in cleaned_def if isinstance(m, dict)]
+    R.check("默认保留tool角色", "tool" in roles_def, str(roles_def))
+    R.check("默认保留function角色", "function" in roles_def, str(roles_def))
+    asst_def = [m for m in cleaned_def if m.get("role") == "assistant"]
+    R.check("默认保留assistant的tool_calls字段", all("tool_calls" in m for m in asst_def), str(asst_def))
 
 
 def test_11_plain_text_no_old_context_injected():
@@ -369,7 +390,8 @@ def test_11_plain_text_no_old_context_injected():
     resp = router.handle({"model": "agent-eyes-main-vision", "messages": msgs2})
     R.check("vision未再调用", vh["p"].called == v1, f"v1={v1} now={vh['p'].called}")
     R.check("无错误", resp.error is None, str(resp.error))
-    # No visual context block forwarded to main (only the no-tools constraint system msg).
+    # Default mode injects NO visual context block (the no-tools constraint is
+    # also not injected in block_fake_text_only mode).
     ctx_msgs = [m for m in mh["p"].last_messages if m.get("role") == "system"
                 and "以下是 Agent Eyes 视觉模型" in str(m.get("content", ""))]
     R.check("未注入旧视觉上下文块", len(ctx_msgs) == 0, f"出现 {len(ctx_msgs)} 块")
@@ -414,8 +436,9 @@ def test_14_vision_direct_nonstream_blocked():
     resp = router.handle({"model": "agent-eyes-vision-direct",
                           "messages": [_user_img("看图", _img_url(_PNG_A))]})
     R.check("无错误", resp.error is None, str(resp.error))
-    R.check("未泄漏<tool_call>", "<tool_call" not in (resp.content or ""), resp.content or "")
-    R.check("含熔断说明", "当前模式不支持工具调用" in (resp.content or ""), resp.content or "")
+    R.check("未泄漏name=List", 'name="List"' not in (resp.content or ""), resp.content or "")
+    R.check("未泄漏</tool_call>", "</tool_call>" not in (resp.content or ""), resp.content or "")
+    R.check("含熔断说明", "检测到模型试图" in (resp.content or ""), resp.content or "")
 
 
 def test_15_vision_direct_stream_blocked():
@@ -426,8 +449,9 @@ def test_15_vision_direct_stream_blocked():
         {"model": "agent-eyes-vision-direct", "stream": True,
          "messages": [_user_img("看图", _img_url(_PNG_A))]}))
     joined = "".join(c.get("content", "") for c in chunks if "content" in c)
-    R.check("未泄漏<tool_call>", "<tool_call" not in joined, joined[:200])
-    R.check("含熔断说明", "当前模式不支持工具调用" in joined, joined[:200])
+    R.check("未泄漏WebSearch", 'name="WebSearch"' not in joined, joined[:200])
+    R.check("未泄漏</tool_call>", "</tool_call>" not in joined, joined[:200])
+    R.check("含熔断说明", "检测到模型试图" in joined, joined[:200])
 
 
 def main() -> int:
@@ -436,14 +460,14 @@ def main() -> int:
     for fn in [
         test_1_midstream_tool_call_blocked,
         test_2_split_tag_across_deltas,
-        test_3_no_tools_constraint_injected,
-        test_4_history_tool_protocol_triggers_constraint,
+        test_3_no_tools_constraint_only_in_disabled,
+        test_4_history_tool_protocol_no_constraint_by_default,
         test_5_attribute_name_fragments_blocked,
         test_6_old_agent_eyes_hints_scrubbed,
         test_7_old_visual_context_blocks_dropped,
         test_8_current_turn_context_preserved,
         test_9_old_pseudo_toolcall_scrubbed,
-        test_10_tool_function_messages_dropped,
+        test_10_tool_function_messages_dropped_in_disabled,
         test_11_plain_text_no_old_context_injected,
         test_12_plain_text_early_hint,
         test_13_image_early_hint,

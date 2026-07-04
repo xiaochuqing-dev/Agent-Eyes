@@ -148,11 +148,19 @@ class Settings:
     cache_enabled: bool = True
     cache_max_entries: int = 64
 
-    # --- Phase 1 stability: tool-call hardening + context safety ---
-    # When True, always prepend the no-tools constraint system message to the
-    # main model so a plain-text model does not hallucinate tool-call protocols.
-    # Default True: cheap insurance, never hurts a plain-text answer.
-    tool_guard_constraint: bool = True
+    # --- Phase 1 stability: tool-call policy + context safety ---
+    # Tool-handling mode (see core.tool_guard.ALL_TOOL_MODES):
+    #   * "block_fake_text_only" (DEFAULT) — forward real tool fields AND
+    #     structured tool_calls; only intercept fake tool-call *text* in
+    #     assistant content. Keeps ZCode / Codex tool capability intact.
+    #   * "passthrough" — forward everything, block nothing.
+    #   * "disabled" — strip all tool fields + inject the no-tools constraint;
+    #     pure chat / vision-Q&A only.
+    tool_mode: str = "block_fake_text_only"
+    # Legacy bool kept for backwards-compat with old config.toml files. When an
+    # old config sets ``tool_guard_constraint = true``, it is mapped to
+    # ``tool_mode = disabled`` on load. New configs should set ``tool_mode``.
+    tool_guard_constraint: bool = False
 
     # ------------------------------------------------------------------
     # (De)serialization
@@ -174,6 +182,7 @@ class Settings:
                 "save_full_prompt": self.save_full_prompt,
                 "save_images": self.save_images,
                 "save_full_response": self.save_full_response,
+                "tool_mode": self.tool_mode,
             },
             "budget": {
                 "soft_budget": self.budget.soft_budget,
@@ -222,6 +231,20 @@ class Settings:
         s.save_full_response = bool(
             beh.get("save_full_response", s.save_full_response)
         )
+        # tool_mode (new) with backwards-compat for the legacy
+        # tool_guard_constraint bool: an old config that set
+        # tool_guard_constraint=true (under behavior) is mapped to disabled.
+        from ..core.tool_guard import (
+            DEFAULT_TOOL_MODE,
+            TOOL_MODE_DISABLED,
+            normalize_tool_mode,
+        )
+        if "tool_mode" in beh and beh["tool_mode"] is not None:
+            s.tool_mode = normalize_tool_mode(beh["tool_mode"])
+        elif bool(beh.get("tool_guard_constraint", False)):
+            s.tool_mode = TOOL_MODE_DISABLED
+        else:
+            s.tool_mode = DEFAULT_TOOL_MODE
 
         bud = data.get("budget", {}) or {}
         s.budget.soft_budget = float(bud.get("soft_budget", 0.0) or 0.0)
@@ -272,6 +295,9 @@ class Settings:
             self.progress_mode = patch["progress_mode"]
         if "log_mode" in patch:
             self.log_mode = patch["log_mode"]
+        if "tool_mode" in patch:
+            from ..core.tool_guard import normalize_tool_mode
+            self.tool_mode = normalize_tool_mode(patch["tool_mode"])
         if "local_port" in patch:
             self.local_port = int(patch["local_port"])
         if "local_api_key" in patch:
@@ -319,6 +345,7 @@ class Settings:
             f"  {describe_level(self.vision_level)}",
             "",
             f"进度提示: {self.progress_mode} | 日志模式: {self.log_mode}",
+            f"工具模式: {self.tool_mode}",
             f"缓存: enabled={self.cache_enabled} (max {self.cache_max_entries})",
             f"超时: vision={self.vision_timeout}s main={self.main_timeout}s",
             f"预算: soft={self.budget.soft_budget} hard={self.budget.hard_budget} CNY",

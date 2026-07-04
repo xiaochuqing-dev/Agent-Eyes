@@ -22,9 +22,13 @@ from ..core.privacy import PrivacyGate
 from ..core.history_clean import clean_history_for_main_model
 from ..core.tool_guard import (
     _NO_TOOLS_CONSTRAINT,
+    DEFAULT_TOOL_MODE,
+    TOOL_MODE_DISABLED,
     guard_content,
     guard_stream,
-    messages_contain_tool_results,
+    normalize_tool_mode,
+    should_inject_no_tools_constraint,
+    should_strip_tool_fields,
     strip_tool_fields,
 )
 from ..core.vision_levels import (
@@ -60,6 +64,10 @@ class RoutedResponse:
     had_images: bool = False
     vision_used: bool = False
     response_mode: str = "vision_to_main"  # vision_direct | vision_to_main
+    # Real structured tool calls (agent client protocol). Forwarded verbatim;
+    # never routed through the text guard.
+    tool_calls: Any = None
+    function_call: Any = None
 
 
 class Router:
@@ -77,6 +85,11 @@ class Router:
         self.privacy = PrivacyGate(settings)
 
     # ------------------------------------------------------------------
+    @property
+    def tool_mode(self) -> str:
+        """The active tool-handling mode (see tool_guard.ALL_TOOL_MODES)."""
+        return normalize_tool_mode(getattr(self.settings, "tool_mode", DEFAULT_TOOL_MODE))
+
     def _main_provider(self, timeout: float | None = None):
         to = timeout if timeout is not None else self.settings.main_timeout
         # Inject the timeout into the provider config copy.
@@ -99,11 +112,12 @@ class Router:
     def _main_kwargs(self, request: dict[str, Any]) -> dict[str, Any]:
         """Pick the OpenAI params we forward from the inbound request.
 
-        Tool-bearing fields (tools / tool_choice / functions / ...) are NEVER
-        forwarded to the main model: Agent Eyes is a vision gateway, not a tool
-        backend, and passing them would induce a plain-text model to emit pseudo
-        tool-call text. They are stripped upstream in ``_handle_to_main`` /
-        ``_handle_to_main_stream``; this method only ever sees a cleaned body.
+        Tool-bearing fields (``tools`` / ``tool_choice`` / ``functions`` /
+        ``function_call`` / ``parallel_tool_calls`` / ``web_search_options``)
+        are FORWARDED to the main model in ``passthrough`` and
+        ``block_fake_text_only`` modes, so the agent client keeps its tool
+        capability. They are only withheld in ``disabled`` mode (where
+        ``strip_tool_fields`` already removed them from the body upstream).
         """
         kw: dict[str, Any] = {}
         for k in ("temperature", "top_p", "stop"):
@@ -114,6 +128,20 @@ class Router:
             kw["max_tokens"] = request["max_completion_tokens"]
         elif request.get("max_tokens") is not None:
             kw["max_tokens"] = request["max_tokens"]
+        # Forward real tool fields so agent clients (ZCode / Codex) keep their
+        # tool-calling capability. Skipped in disabled mode (fields already
+        # stripped from the body, and we don't want to re-introduce them).
+        if self.tool_mode != TOOL_MODE_DISABLED:
+            for k in (
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "functions",
+                "function_call",
+                "web_search_options",
+            ):
+                if k in request and request[k] is not None:
+                    kw[k] = request[k]
         return kw
 
     def _prepare_main_messages(
@@ -123,62 +151,36 @@ class Router:
     ) -> list[dict[str, Any]]:
         """Finalize the messages list sent to the main model.
 
-        Two phase-1 hardening steps applied here (problem 1 stage A + problem 2):
+        Two steps:
 
           1. **History cleaning**: strip old ``[Agent Eyes]`` progress hints,
-             OLD injected visual-context blocks, old pseudo tool-call text, and
-             tool/function role messages from the history so they cannot
-             contaminate the current turn or re-induce tool calls. The fresh
-             visual-context block for the CURRENT turn (already injected by the
-             pipeline into ``forward_messages``) is preserved — the cleaner only
-             drops OLD context blocks, and the fresh one is inserted AFTER
-             cleaning in the pipeline's rewrite path. When the pipeline did a
-             plain-text forward (no rewrite), we clean the raw history here.
+             OLD injected visual-context blocks, and (in
+             ``block_fake_text_only`` / ``disabled`` modes) old pseudo tool-call
+             text. In ``passthrough`` / ``block_fake_text_only`` the agent
+             client's real tool history (tool/function role messages and
+             assistant ``tool_calls`` / ``function_call`` fields) is PRESERVED;
+             it is only stripped in ``disabled`` mode. The fresh visual-context
+             block for the CURRENT turn is preserved — the cleaner only drops
+             OLD context blocks, and the fresh one is inserted AFTER cleaning
+             in the pipeline's rewrite path. When the pipeline did a plain-text
+             forward (no rewrite), we clean the raw history here.
 
-          2. **No-tools constraint**: inject a short system message telling the
-             main model it cannot call tools, so a plain-text model does not
-             hallucinate tool-call protocols in the first place. Injected only
-             once, at the very front, so it cannot be mistaken for user content.
+          2. **No-tools constraint**: ONLY in ``disabled`` mode do we inject a
+             short system message telling the main model it cannot call tools.
+             In ``passthrough`` / ``block_fake_text_only`` the agent client's
+             tool capability is preserved and no such constraint is injected.
 
-        ``original_messages`` is the raw pre-routing message list, used to
-        detect whether the history carries tool-result messages (a strong
-        agent-context signal that makes the constraint especially important).
+        ``original_messages`` is the raw pre-routing message list, retained for
+        diagnostics; the constraint decision now depends solely on ``tool_mode``.
         """
-        cleaned = clean_history_for_main_model(forward_messages)
-        needs_constraint = (
-            messages_contain_tool_results(original_messages)
-            or self._history_has_tool_protocol(original_messages)
-        )
-        if needs_constraint or self.settings.tool_guard_constraint:
+        cleaned = clean_history_for_main_model(forward_messages, tool_mode=self.tool_mode)
+        if should_inject_no_tools_constraint(self.tool_mode):
             # Prepend the constraint as a LEADING system message, separate from
             # any visual-context system block (which must keep its header intact
             # so the history cleaner can still recognize it next turn). Prepend
             # so it frames the whole conversation and is not drowned by history.
             cleaned = [{"role": "system", "content": _NO_TOOLS_CONSTRAINT}] + cleaned
         return cleaned
-
-    @staticmethod
-    def _history_has_tool_protocol(messages: list[dict[str, Any]]) -> bool:
-        """Cheap check: does any assistant turn's text carry a tool-call
-        protocol fragment? If so, the no-tools constraint is warranted even
-        without structured tool-result messages."""
-        from ..core.tool_guard import detect_pseudo_tool_call
-
-        for m in messages or []:
-            if not isinstance(m, dict):
-                continue
-            if str(m.get("role") or "") != "assistant":
-                continue
-            content = m.get("content")
-            text = content if isinstance(content, str) else None
-            if isinstance(content, list):
-                text = "\n".join(
-                    b.get("text", "") for b in content
-                    if isinstance(b, dict) and b.get("type") in ("text", "output_text")
-                )
-            if text and detect_pseudo_tool_call(text).blocked:
-                return True
-        return False
 
     # ------------------------------------------------------------------
     # Explicit routing (dual-route spec section 2).
@@ -264,9 +266,10 @@ class Router:
         # output is the user-facing answer as-is. Only log + wrap.
         self._log_vision_direct(res.prompt_tokens, res.completion_tokens, had_images,
                                 binding, success=True)
-        # Phase 1: even the direct route passes through the tool-call guard so a
-        # vision model that hallucinates a tool-call protocol never leaks raw.
-        safe_content, blocked = guard_content(res.content or "")
+        # The direct route still passes content through the fake-tool-text guard
+        # so a vision model that hallucinates a tool-call *text* protocol never
+        # leaks raw. Real structured tool_calls (if any) are forwarded verbatim.
+        safe_content, blocked = guard_content(res.content or "", tool_mode=self.tool_mode)
         if blocked:
             self.logger.debug("pseudo_tool_call_blocked route=vision_direct")
         return RoutedResponse(
@@ -329,9 +332,10 @@ class Router:
                 return
             self._log_vision_direct(pt, ct, had_images, binding, success=True)
 
-        # Phase 1: even the direct route passes through the tool-call guard so a
-        # vision model that hallucinates a tool-call protocol never leaks raw.
-        yield from guard_stream(_raw_deltas(), logger=self.logger)
+        # The direct route still passes content through the fake-tool-text guard
+        # so a vision model that hallucinates a tool-call *text* protocol never
+        # leaks raw. Real structured tool_calls are forwarded untouched.
+        yield from guard_stream(_raw_deltas(), logger=self.logger, tool_mode=self.tool_mode)
 
     def _log_vision_direct(self, pt, ct, had_images, binding, success, error="", kind=""):
         cost_cny = self.cost.estimate("vision", pt, ct)
@@ -358,10 +362,10 @@ class Router:
         return self._handle_to_main(request)
 
     def _handle_to_main(self, request: dict[str, Any]) -> RoutedResponse:
-        # Phase 1: strip tool-bearing fields so they never reach the main model
-        # (would induce pseudo tool-call output). The cleaned body is what the
-        # rest of this method sees.
-        request = strip_tool_fields(request, logger=self.logger)
+        # Tool-field handling depends on tool_mode: in ``disabled`` mode we strip
+        # tool-bearing fields so they never reach the main model; in the other
+        # modes they are preserved so agent clients keep their tool capability.
+        request = strip_tool_fields(request, tool_mode=self.tool_mode, logger=self.logger)
         messages = request.get("messages") or []
         model = str(request.get("model") or self.settings.local_model)
         last_user_blocks = find_image_blocks_in_last_user_message(messages)
@@ -466,8 +470,10 @@ class Router:
             had_images,
             success=True,
         )
-        # Phase 1: block pseudo tool-call text before it reaches the client.
-        safe_content, blocked = guard_content(res.content or "")
+        # Block pseudo tool-call *text* before it reaches the client. Real
+        # structured tool_calls / function_call fields are forwarded verbatim
+        # (they are the agent client's protocol, not prose to text-guard).
+        safe_content, blocked = guard_content(res.content or "", tool_mode=self.tool_mode)
         if blocked:
             self.logger.debug("pseudo_tool_call_blocked route=non_stream")
         return RoutedResponse(
@@ -479,6 +485,8 @@ class Router:
             had_images=had_images,
             vision_used=vision_used,
             response_mode=ROUTE_TO_MAIN,
+            tool_calls=res.tool_calls,
+            function_call=res.function_call,
         )
 
     # ------------------------------------------------------------------
@@ -498,8 +506,8 @@ class Router:
     def _handle_to_main_stream(
         self, request: dict[str, Any]
     ) -> Iterator[dict[str, Any]]:
-        # Phase 1: strip tool-bearing fields before any model call.
-        request = strip_tool_fields(request, logger=self.logger)
+        # Tool-field handling depends on tool_mode (see _handle_to_main).
+        request = strip_tool_fields(request, tool_mode=self.tool_mode, logger=self.logger)
         messages = request.get("messages") or []
         last_user_blocks = find_image_blocks_in_last_user_message(messages)
         progress_on = self.settings.progress_mode != "off"
@@ -606,15 +614,16 @@ class Router:
                 return
             self._log_main(pt, ct, had_images, success=True)
 
-        # Phase 1: clean the history + inject the no-tools constraint before the
-        # main model sees it (problem 1 stage A + problem 2).
+        # Clean the history (tool-mode-aware) + inject the no-tools constraint
+        # (disabled mode only) before the main model sees it.
         final_messages = self._prepare_main_messages(forward_messages, messages)
 
-        # Phase 1: run the main-model delta stream through the pseudo tool-call
-        # guard. Clean content passes through (possibly after a short leading
-        # buffer); a detected pseudo tool-call is replaced with the notice and
-        # further content is suppressed while usage/finish_reason still flow.
-        yield from guard_stream(_raw_deltas(), logger=self.logger)
+        # Run the main-model delta stream through the fake-tool-text guard.
+        # Clean content passes through (possibly after a short leading buffer);
+        # a detected pseudo tool-call *text* fragment is replaced with the
+        # notice and further content is suppressed while usage/finish_reason and
+        # real structured tool_calls still flow through.
+        yield from guard_stream(_raw_deltas(), logger=self.logger, tool_mode=self.tool_mode)
 
     # ------------------------------------------------------------------
     def _log_main(

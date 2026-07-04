@@ -1,34 +1,52 @@
-"""Tool-call guard (Agent Eyes phase 1).
+"""Tool-call guard (Agent Eyes — preserve real tool calls, block fake tool text).
 
-Agent Eyes is a *vision gateway*, not a tool-execution backend. In phase 1 we
-do NOT bridge, translate, or execute any tool calls. Two responsibilities live
-here, both at the generic core/pipeline layer (never inside a provider):
+Agent Eyes is a *vision gateway*. Its job is to add vision to a plain-text main
+model, NOT to disable the agent client's own tool-calling capability. ZCode /
+Codex / OpenAI-compatible agent clients send real structured tool fields
+(``tools`` / ``tool_choice`` / ``tool_calls`` / ``function_call`` ...) and
+expect structured ``tool_calls`` back. Agent Eyes must **transparently forward**
+those, and only intercept *fake* tool-call text — i.e. a plain-text main model
+that hallucinates ``<tool_call>`` / DSML / ``invoke name=`` protocol fragments
+into its **content** string.
 
-1. **Input hardening** (:func:`strip_tool_fields`): when a client (Codex, an
-   agent SDK, etc.) sends ``tools`` / ``tool_choice`` / ``functions`` / function
-   ``messages`` etc., we strip them out so they never reach a plain text main
-   model that would then hallucinate tool-call protocols. Stripping is logged at
-   debug level as ``ignored_tool_fields``.
+Three responsibilities live here, all at the generic core/pipeline layer (never
+inside a provider):
 
-2. **Output hardening** (:func:`detect_pseudo_tool_call` +
-   :func:`guard_content` / :func:`guard_stream`): when the main model *does*
-   emit a pseudo tool-call (``<tool_call>``, ``<function_calls>``, a JSON
-   ``tool_calls`` array, ``invoke``/``run`` commands, etc.) we intercept it and
-   replace the offending text with a natural-language explanation, instead of
-   leaking raw protocol text to the client.
+1. **Tool-mode policy** (:data:`ALL_TOOL_MODES` + :func:`normalize_tool_mode`):
+   three modes govern how tool fields are handled end-to-end:
+     * ``passthrough``           — forward everything, block nothing.
+     * ``block_fake_text_only``  — forward real tool fields AND structured
+                                   ``tool_calls``; only intercept fake tool-call
+                                   *text* in assistant content. (DEFAULT)
+     * ``disabled``              — strip all tool fields + inject the no-tools
+                                   constraint; pure chat / vision-Q&A only.
+
+2. **Input hardening** (:func:`strip_tool_fields`): ONLY in ``disabled`` mode do
+   we remove ``tools`` / ``tool_choice`` / ``functions`` / ``function_call`` /
+   ``parallel_tool_calls`` / ``web_search_options``. In the other two modes the
+   fields are preserved so the agent client keeps its tool capability. Stripping
+   is logged at debug level as ``ignored_tool_fields``.
+
+3. **Output hardening** (:func:`detect_pseudo_tool_call` +
+   :func:`guard_content` / :func:`guard_stream`): when the main model emits a
+   pseudo tool-call **as ordinary content text** (``<tool_call>``,
+   ``<function_calls>``, a JSON ``tool_calls`` array, ``invoke``/``run``
+   commands, DSML ``name="..."`` ...) we intercept that *text* and replace it
+   with a natural-language note. Structured ``tool_calls`` / ``function_call``
+   *fields* on a delta are **real tool calls** and are passed through untouched.
 
 Both halves are provider/client-agnostic: they pattern-match on structure, not
 on any specific tool name, so they work for ZCode / Codex / OpenAI-compatible
 clients and for any plain-text main model (DeepSeek, GLM, custom, ...).
 
-Phase 1 hardening (this revision): the streaming guard no longer inspects only
-the *leading* content window. A pseudo tool-call fragment can appear mid-output
-(after a paragraph of clean prose that fills the early buffer and gets flushed).
-We therefore scan *continuously*: every incoming content delta is appended to a
-small sliding buffer and re-checked, so a ``<tool_call>`` appearing at any
-position is caught before it leaks. Once a stream is committed clean, we still
-scan subsequent deltas incrementally (cheap substring check) rather than passing
-them through raw.
+Streaming hardening: the guard no longer inspects only the *leading* content
+window. A pseudo tool-call fragment can appear mid-output (after a paragraph of
+clean prose that fills the early buffer and gets flushed). We therefore scan
+*continuously*: every incoming content delta is appended to a small sliding
+buffer and re-checked, so a ``<tool_call>`` appearing at any position is caught
+before it leaks. Once a stream is committed clean, we still scan subsequent
+deltas incrementally (cheap substring check) rather than passing them through
+raw.
 """
 
 from __future__ import annotations
@@ -38,11 +56,60 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 # ---------------------------------------------------------------------------
-# 1. Input hardening: strip tool-bearing fields from a request body.
+# 0. Tool-mode policy.
 # ---------------------------------------------------------------------------
-# Fields that carry tool/function capability. Their presence can induce a plain
-# text main model into emitting pseudo tool-call text, so we never forward them
-# to providers in phase 1.
+# Three modes govern tool handling across the whole gateway. The default
+# (``block_fake_text_only``) keeps agent clients' tool capability intact while
+# still protecting plain-text main models from leaking fake tool-call text.
+TOOL_MODE_PASSTHROUGH = "passthrough"
+TOOL_MODE_BLOCK_FAKE_TEXT = "block_fake_text_only"
+TOOL_MODE_DISABLED = "disabled"
+ALL_TOOL_MODES = (
+    TOOL_MODE_BLOCK_FAKE_TEXT,
+    TOOL_MODE_PASSTHROUGH,
+    TOOL_MODE_DISABLED,
+)
+DEFAULT_TOOL_MODE = TOOL_MODE_BLOCK_FAKE_TEXT
+
+
+def normalize_tool_mode(value: Any) -> str:
+    """Validate / coerce ``value`` to a known tool_mode. Falls back to default."""
+    if not value:
+        return DEFAULT_TOOL_MODE
+    s = str(value).strip().lower()
+    # Backwards-compat: the old ``tool_guard_constraint`` bool mapped True ->
+    # inject the no-tools constraint. Accept legacy spellings too.
+    if s in ("true", "1", "yes", "on"):
+        return TOOL_MODE_DISABLED
+    if s in ("false", "0", "no", "off"):
+        return TOOL_MODE_BLOCK_FAKE_TEXT
+    if s in ALL_TOOL_MODES:
+        return s
+    # Common short aliases.
+    if s in ("block", "block_fake", "fake"):
+        return TOOL_MODE_BLOCK_FAKE_TEXT
+    if s in ("disable", "off_tools", "no_tools"):
+        return TOOL_MODE_DISABLED
+    return DEFAULT_TOOL_MODE
+
+
+def should_strip_tool_fields(tool_mode: str) -> bool:
+    """True iff the given mode strips tool fields from the request body."""
+    return normalize_tool_mode(tool_mode) == TOOL_MODE_DISABLED
+
+
+def should_inject_no_tools_constraint(tool_mode: str) -> bool:
+    """True iff the given mode injects the no-tools system constraint."""
+    return normalize_tool_mode(tool_mode) == TOOL_MODE_DISABLED
+
+
+# ---------------------------------------------------------------------------
+# 1. Input hardening: strip tool-bearing fields from a request body (disabled
+#    mode only).
+# ---------------------------------------------------------------------------
+# Fields that carry tool/function capability. In ``disabled`` mode we remove
+# them so a plain-text model is never induced to emit pseudo tool-call text. In
+# the other two modes they are preserved so agent clients keep their tools.
 _TOOL_REQUEST_FIELDS: tuple[str, ...] = (
     "tools",
     "tool_choice",
@@ -53,15 +120,23 @@ _TOOL_REQUEST_FIELDS: tuple[str, ...] = (
 )
 
 
-def strip_tool_fields(body: dict[str, Any], logger=None) -> dict[str, Any]:
+def strip_tool_fields(
+    body: dict[str, Any],
+    tool_mode: str = DEFAULT_TOOL_MODE,
+    logger=None,
+) -> dict[str, Any]:
     """Return a shallow copy of ``body`` with tool/function fields removed.
 
-    Never mutates the input. Records the removed field names via
+    Only acts in ``disabled`` mode. In ``passthrough`` / ``block_fake_text_only``
+    the body is returned unchanged so the agent client's real tool fields reach
+    the main model. Never mutates the input. Records the removed field names via
     ``logger.debug(...)`` when a debug logger is supplied, so the operator can
     see *which* tool fields a client tried to send. No tool names, no payloads,
     no keys are logged — only the field-name list.
     """
     if not isinstance(body, dict):
+        return body
+    if not should_strip_tool_fields(tool_mode):
         return body
     removed = [k for k in _TOOL_REQUEST_FIELDS if k in body]
     if not removed:
@@ -79,9 +154,9 @@ def messages_contain_tool_results(messages: list[dict[str, Any]]) -> bool:
     """Cheap check: does the message history carry tool / function results?
 
     Some clients (Codex agent mode) re-send prior ``tool`` / ``function`` role
-    messages. Leaving those in nudges the main model toward emitting more tool
-    calls, so in phase 1 we flag the request for output hardening even when the
-    model's own text looks borderline.
+    messages. In ``disabled`` mode that nudges the main model toward emitting
+    more tool calls, so we flag the request for the no-tools constraint. In the
+    other modes this is normal agent context and is preserved.
     """
     for m in messages or []:
         if not isinstance(m, dict):
@@ -160,16 +235,18 @@ _TAG_OPEN_ANCHORS: tuple[str, ...] = (
     "<parameter",
 )
 
-# The natural-language explanation returned when a pseudo tool call is blocked.
-# Phase 1 explicitly does NOT execute tools.
+# The natural-language explanation returned when a *fake* tool-call text
+# fragment is blocked. Phrased to make clear this is about fake *text*, not
+# about disabling the client's real tool capability.
 _BLOCKED_NOTICE = (
-    "[Agent Eyes] 当前模式不支持工具调用。请切换到支持工具执行的原生 Agent 模型执行文件、命令或网页搜索操作；"
-    "或者让我基于已有文本/图片信息给出分析建议。"
+    "[Agent Eyes] 检测到模型试图以普通文本输出伪工具调用协议（如 <tool_call> / invoke / "
+    "DSML），但该内容未被识别为结构化工具调用，已拦截以免误导。"
+    "如需执行命令、读文件或网页搜索，请让客户端通过其原生工具调用能力发起。"
 )
 
 # The system-level constraint injected (as a system message) before the main
-# model is called, so a plain-text model does not hallucinate tool-call
-# protocols in the first place. Generic — never names a specific tool.
+# model is called IN DISABLED MODE ONLY, so a plain-text model does not
+# hallucinate tool-call protocols. Generic — never names a specific tool.
 # Note: phrased to avoid the literal "视觉上下文" so it is distinguishable from
 # the pipeline's injected visual-context block.
 _NO_TOOLS_CONSTRAINT = (
@@ -199,7 +276,9 @@ def detect_pseudo_tool_call(text: str) -> GuardVerdict:
     NOT forward ``text``; emit ``replacement`` instead. Detection is
     structural: a bare word like "WebSearch" or "bash" inside a sentence does
     NOT count — only an actual ``<tool_call>`` / JSON ``tool_calls`` array /
-    ``invoke name=`` fragment does.
+    ``invoke name=`` fragment does. This inspects **content text only**;
+    structured ``tool_calls`` / ``function_call`` fields are real tool calls
+    and are never routed through here.
     """
     if not text:
         return GuardVerdict(blocked=False)
@@ -226,30 +305,35 @@ def _content_may_open_tag(text: str) -> bool:
     return any(a in low for a in _TAG_OPEN_ANCHORS)
 
 
-# A second, message-level check: an assistant message carrying a structured
-# tool_calls / function_call field is a hard pseudo-tool signal regardless of
-# the prose. (Phase 1: we never claim to execute these.)
 def _has_structured_tool_call_field(delta: dict[str, Any]) -> bool:
+    """Does this delta carry a *real* structured tool_calls / function_call?
+
+    This is a REAL tool call (the agent client's protocol), NOT fake text. The
+    streaming guard uses this to forward such deltas untouched instead of
+    routing their (possibly empty) content through the text guard.
+    """
     tc = delta.get("tool_calls")
     fc = delta.get("function_call")
     return bool(tc) or bool(fc)
 
 
-def _delta_strip_tool_fields(delta: dict[str, Any]) -> dict[str, Any]:
-    """Drop tool_calls / function_call keys from a single delta (passthrough)."""
-    if not isinstance(delta, dict):
-        return delta
-    if "tool_calls" in delta or "function_call" in delta:
-        return {k: v for k, v in delta.items() if k not in ("tool_calls", "function_call")}
-    return delta
-
-
 # ---------------------------------------------------------------------------
 # 3. Non-streaming guard: inspect the full content before it leaves.
 # ---------------------------------------------------------------------------
-def guard_content(content: str) -> tuple[str, bool]:
-    """Inspect final non-streaming content. Returns (safe_text, was_blocked)."""
+def guard_content(
+    content: str,
+    tool_mode: str = DEFAULT_TOOL_MODE,
+) -> tuple[str, bool]:
+    """Inspect final non-streaming content. Returns (safe_text, was_blocked).
+
+    Only content *text* is inspected, and ONLY in ``block_fake_text_only`` and
+    ``disabled`` modes. In ``passthrough`` mode nothing is blocked. Structured
+    tool_calls are handled by the caller (router) and passed through separately;
+    they never reach here.
+    """
     if not content:
+        return content, False
+    if normalize_tool_mode(tool_mode) == TOOL_MODE_PASSTHROUGH:
         return content, False
     v = detect_pseudo_tool_call(content)
     if v.blocked:
@@ -264,6 +348,9 @@ def guard_content(content: str) -> tuple[str, bool]:
 #    flushed. Strategy:
 #      * ``reasoning`` deltas are forwarded immediately (the thinking stream
 #        must stay live; tool-call protocols only appear in the *content*).
+#      * A delta carrying a structured ``tool_calls`` / ``function_call`` field
+#        is a REAL tool call — forward it UNTOUCHED (do not block, do not strip
+#        the field). Only its *content* text, if any, is still text-guarded.
 #      * Each content delta is appended to a small rolling buffer and the FULL
 #        accumulated-so-far content is re-scanned every time. If a pattern is
 #        found, we block: emit the notice once, then suppress all further
@@ -274,8 +361,6 @@ def guard_content(content: str) -> tuple[str, bool]:
 #        decided clean, OR (b) a cheap substring pre-check says a tag opener
 #        might be present in the new delta. Once we have committed clean AND
 #        the pre-check stays negative, deltas pass through verbatim.
-#      * A structured ``tool_calls`` / ``function_call`` field on any delta is
-#        an immediate block.
 #    The buffer is capped so a very long clean answer does not keep growing
 #    memory; once the accumulated content exceeds the cap and no anchor is
 #    pending, we drop the buffer and switch to passthrough-with-precheck mode.
@@ -314,26 +399,38 @@ class StreamGuardState:
 def guard_stream(
     deltas: Iterator[dict[str, Any]],
     logger=None,
+    tool_mode: str = DEFAULT_TOOL_MODE,
 ) -> Iterator[dict[str, Any]]:
-    """Filter a main-model delta stream, blocking pseudo tool-call output.
+    """Filter a main-model delta stream, blocking pseudo tool-call *text*.
 
-    Continuous-scan strategy (phase 1 hardening):
+    Continuous-scan strategy:
 
+      * In ``passthrough`` mode nothing is blocked — deltas are forwarded raw.
       * ``reasoning`` deltas are forwarded immediately (the thinking stream must
         stay live; tool-call protocols only appear in the *content*, not the
         thinking, and even if they did, leaking thinking text is harmless).
+      * A delta carrying a structured ``tool_calls`` / ``function_call`` field
+        is a REAL tool call from the agent protocol. It is forwarded UNTOUCHED
+        — the field is never stripped, never blocked. (This is the fix that
+        restores ZCode / Codex tool capability.) Any *content* on the same
+        delta is still run through the text guard.
       * The leading content is buffered up to ``_STREAM_INSPECT_WINDOW`` chars.
         As soon as a pseudo tool-call pattern is found we BLOCK; if the buffer
         fills without one we flush it and switch to passthrough mode.
-      * In passthrough mode we still run a cheap substring pre-check on EVERY
-        incoming content delta. If a tool-call tag opener *might* be present,
-        we hold that delta (plus a rolling tail) and re-run the full pattern
-        match — so a ``<tool_call>`` appearing mid-output is caught before it
-        leaks. If the pre-check stays negative, the delta passes through raw.
-      * A structured ``tool_calls`` / ``function_call`` field on any delta is an
-        immediate block.
+      * In passthrough-with-precheck mode we still run a cheap substring
+        pre-check on EVERY incoming content delta. If a tool-call tag opener
+        *might* be present, we hold that delta (plus a rolling tail) and re-run
+        the full pattern match — so a ``<tool_call>`` appearing mid-output is
+        caught before it leaks. If the pre-check stays negative, the delta
+        passes through raw.
     """
     state = StreamGuardState()
+
+    # passthrough mode: forward everything, block nothing.
+    if normalize_tool_mode(tool_mode) == TOOL_MODE_PASSTHROUGH:
+        for delta in deltas:
+            yield delta
+        return
 
     def _emit_notice_once(reason: str) -> Iterator[dict[str, Any]]:
         if not state.notice_sent:
@@ -357,31 +454,39 @@ def guard_stream(
         return False
 
     for delta in deltas:
-        # Structured tool-call field -> hard block immediately. Drop the field
-        # but keep draining so usage / finish_reason still arrive.
-        if _has_structured_tool_call_field(delta):
-            state.decided = True
-            state.blocked = True
-            yield from _emit_notice_once("structured_tool_calls_field")
-            rest = _delta_strip_tool_fields(delta)
-            if rest:
-                yield rest
-            continue
+        # A structured tool_calls / function_call field is a REAL tool call.
+        # Forward the whole delta untouched; only its content text (if any) is
+        # still subject to the text guard below. We do NOT strip the field and
+        # we do NOT block on it.
+        has_structured = _has_structured_tool_call_field(delta)
 
         # Reasoning passes through untouched (keeps the thinking stream live).
         reasoning = delta.get("reasoning")
         content = delta.get("content")
         has_content = content is not None and content != ""
 
+        # If this delta carries a real structured tool call, pass it through
+        # verbatim (the field survives to the client). We still text-guard any
+        # content on the same delta by routing it through the normal path below;
+        # the structured field itself is re-attached to the emitted delta.
+        if has_structured and not has_content:
+            # Pure structured tool-call delta: forward as-is, nothing to guard.
+            yield delta
+            continue
+
         if state.decided:
             if state.blocked:
-                # Already blocked: suppress content, pass usage / finish / reasoning.
+                # Already blocked: suppress content, pass usage / finish /
+                # reasoning / structured-tool fields through so the SSE
+                # lifecycle and any tool-call protocol stay well-formed.
                 if has_content:
                     state.saw_content = True
+                    # Drop only the content; keep structured fields + usage.
+                    rest = {k: v for k, v in delta.items() if k != "content"}
+                    if rest:
+                        yield rest
                     continue
-                out = _delta_strip_tool_fields({k: v for k, v in delta.items() if k != "content"})
-                if out:
-                    yield out
+                yield delta
             else:
                 # Already decided clean: passthrough, but KEEP scanning for a
                 # tool-call tag opener appearing mid-output (the phase 1 fix).
@@ -397,7 +502,7 @@ def guard_stream(
                         # Fall through to the buffering logic below by re-routing.
                         if _scan_buffer_for_block():
                             yield from _emit_notice_once("pattern_match_midstream")
-                            rest = {k: val for k, val in delta.items() if k != "content"}
+                            rest = {k: v for k, v in delta.items() if k != "content"}
                             if rest:
                                 yield rest
                             continue
@@ -410,13 +515,12 @@ def guard_stream(
                             state.tail = joined[-_STREAM_TAIL_KEEP:]
                             state.buffer = []
                             state.buffered_len = 0
-                            yield {"content": joined}
-                            rest = {k: val for k, val in delta.items() if k != "content"}
-                            if rest:
-                                yield rest
+                            out = dict(delta)
+                            out["content"] = joined
+                            yield out
                         else:
-                            # Still buffering: hold content, pass reasoning/usage.
-                            rest = {k: val for k, val in delta.items() if k != "content"}
+                            # Still buffering: hold content, pass reasoning/usage/structured.
+                            rest = {k: v for k, v in delta.items() if k != "content"}
                             if rest:
                                 yield rest
                         continue
@@ -433,8 +537,8 @@ def guard_stream(
             state.buffered_len += len(content)
             if _scan_buffer_for_block():
                 yield from _emit_notice_once("pattern_match")
-                # The rest of THIS delta (reasoning/usage) still flows.
-                rest = {k: val for k, val in delta.items() if k != "content"}
+                # The rest of THIS delta (reasoning/usage/structured) still flows.
+                rest = {k: v for k, v in delta.items() if k != "content"}
                 if rest:
                     yield rest
                 continue
@@ -446,19 +550,18 @@ def guard_stream(
                 state.tail = joined[-_STREAM_TAIL_KEEP:]
                 state.buffer = []
                 state.buffered_len = 0
-                yield {"content": joined}
-                rest = {k: val for k, val in delta.items() if k != "content"}
-                if rest:
-                    yield rest
+                out = dict(delta)
+                out["content"] = joined
+                yield out
                 continue
-            # Still buffering: emit reasoning/usage/finish on this delta (if any)
-            # but hold the content back.
-            rest = {k: val for k, val in delta.items() if k != "content"}
+            # Still buffering: emit reasoning/usage/finish/structured on this
+            # delta (if any) but hold the content back.
+            rest = {k: v for k, v in delta.items() if k != "content"}
             if rest:
                 yield rest
             continue
 
-        # No content on this delta: forward reasoning/usage/finish as-is.
+        # No content on this delta: forward reasoning/usage/finish/structured as-is.
         yield delta
 
     # Stream ended while still buffering (short clean answer). Flush it.

@@ -87,6 +87,13 @@ def responses_request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     for k in ("temperature", "top_p"):
         if body.get(k) is not None:
             chat_body[k] = body[k]
+    # Forward real tool fields so Codex keeps its tool-calling capability.
+    # The Router's strip_tool_fields() will remove them ONLY in disabled mode,
+    # so forwarding them here is safe and correct for passthrough /
+    # block_fake_text_only (the default for ZCode / Codex).
+    for k in ("tools", "tool_choice", "parallel_tool_calls"):
+        if body.get(k) is not None:
+            chat_body[k] = body[k]
 
     return chat_body
 
@@ -298,7 +305,10 @@ def _summarize_request(body: dict[str, Any], headers: dict[str, str]) -> str:
         else:
             safe_headers[k] = v
 
-    # Codex extra fields (spec section 5) — log presence, ignore safely.
+    # Codex extra fields (spec section 5) — log presence. tools/tool_choice/
+    # parallel_tool_calls are now FORWARDED to the main model (passthrough /
+    # block_fake_text_only modes) so Codex keeps its tool capability; the rest
+    # are still ignored safely.
     extra_fields = [
         "tools", "tool_choice", "parallel_tool_calls", "reasoning", "store",
         "include", "previous_response_id", "metadata", "text",

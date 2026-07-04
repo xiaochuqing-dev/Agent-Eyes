@@ -1,4 +1,4 @@
-"""History context cleaner (phase 1 context-safety fix, problem 2).
+"""History context cleaner (context-safety fix, problem 2).
 
 ZCode and most OpenAI-compatible clients re-send the FULL conversation history
 on every request. That history may carry contamination from earlier turns:
@@ -12,9 +12,10 @@ on every request. That history may carry contamination from earlier turns:
 If we forward that history verbatim, the main model gets pulled toward the old
 task and re-emits pseudo tool calls. This module cleans the history BEFORE it
 reaches the main model, without throwing away the legitimate conversational
-context.
+context — and, crucially, without throwing away the agent client's REAL tool
+history.
 
-Cleaning is conservative and structural:
+Cleaning is conservative, structural, and tool-mode-aware:
 
   * The CURRENT user turn (the last user message) is NEVER edited — that is the
     question we must answer.
@@ -22,10 +23,14 @@ Cleaning is conservative and structural:
     pipeline AFTER cleaning, so cleaning must not strip it. We only strip
     OLD visual-context blocks (those belonging to earlier turns).
   * Old ``[Agent Eyes]`` progress hints are dropped from assistant/system
-    content.
-  * Old pseudo tool-call protocol text is scrubbed from assistant content
-    (replaced with a short neutral note), NOT deleted wholesale — deleting
-    whole assistant turns would distort the conversation.
+    content (every mode — they are never conversation content).
+  * Old pseudo tool-call protocol text in assistant content is scrubbed
+    (replaced with a short neutral note) in ``block_fake_text_only`` and
+    ``disabled`` modes. In ``passthrough`` mode it is left untouched.
+  * Tool/function role messages and assistant ``tool_calls`` / ``function_call``
+    FIELDS are preserved in ``passthrough`` / ``block_fake_text_only`` (they are
+    the agent client's real tool history) and stripped only in ``disabled``
+    mode.
 
 This module is provider/client-agnostic: it operates purely on the OpenAI
 messages list shape.
@@ -36,7 +41,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .tool_guard import detect_pseudo_tool_call
+from .tool_guard import (
+    DEFAULT_TOOL_MODE,
+    TOOL_MODE_BLOCK_FAKE_TEXT,
+    TOOL_MODE_DISABLED,
+    TOOL_MODE_PASSTHROUGH,
+    detect_pseudo_tool_call,
+    normalize_tool_mode,
+)
 
 # ---------------------------------------------------------------------------
 # Markers for Agent Eyes' own internal progress hints. These are short stage
@@ -70,20 +82,25 @@ _MIN_SCRUB_LEN = 8
 
 def clean_history_for_main_model(
     messages: list[dict[str, Any]],
+    tool_mode: str = DEFAULT_TOOL_MODE,
 ) -> list[dict[str, Any]]:
     """Return a cleaned copy of ``messages`` safe to forward to the main model.
 
     Rules (see module docstring):
       * The last user message is preserved verbatim (the current question).
-      * Old ``[Agent Eyes]`` progress hints are stripped from every message.
+      * Old ``[Agent Eyes]`` progress hints are stripped from every message
+        (every mode — they are never conversation content).
       * OLD visual-context system blocks (injected in earlier turns) are
         dropped. The fresh one for the current turn is injected by the pipeline
         AFTER this cleaning, so it is not present yet.
       * Old pseudo tool-call protocol text in assistant turns is replaced with
         a short neutral note (the turn is kept so the conversation shape is
-        preserved).
+        preserved) in ``block_fake_text_only`` and ``disabled`` modes. In
+        ``passthrough`` mode it is left untouched.
       * Tool/function role messages and assistant ``tool_calls`` /
-        ``function_call`` fields are stripped (phase 1 does not bridge tools).
+        ``function_call`` fields are PRESERVED in ``passthrough`` and
+        ``block_fake_text_only`` (the agent client's real tool history) and
+        stripped only in ``disabled`` mode.
       * Empty messages produced by cleaning are dropped (they would only add
         noise), EXCEPT an assistant turn that became empty is replaced with the
         scrubbed note so the role sequence stays valid.
@@ -92,6 +109,10 @@ def clean_history_for_main_model(
     """
     if not messages:
         return messages
+
+    mode = normalize_tool_mode(tool_mode)
+    strip_tool_history = mode == TOOL_MODE_DISABLED
+    scrub_fake_text = mode in (TOOL_MODE_BLOCK_FAKE_TEXT, TOOL_MODE_DISABLED)
 
     # Index of the last user message — everything from here on is the current
     # turn and is preserved verbatim (the pipeline may inject fresh context
@@ -138,20 +159,28 @@ def clean_history_for_main_model(
             out.append(msg)
             continue
 
-        # Tool / function role messages never reach the main model in phase 1.
+        # Tool / function role messages are the agent client's real tool history.
+        # Preserve them unless we are in disabled mode (where tools are off).
         if role in ("tool", "function"):
+            if strip_tool_history:
+                continue
+            out.append(msg)
             continue
 
         content = msg.get("content")
 
         # Assistant turns carrying structured tool_calls / function_call fields:
-        # drop the fields, keep the prose (cleaned below).
-        cleaned_msg = {k: v for k, v in msg.items() if k not in ("tool_calls", "function_call")}
+        # in disabled mode drop the fields, keep the prose (cleaned below). In
+        # the other modes preserve the fields — they are real tool calls.
+        if strip_tool_history:
+            cleaned_msg = {k: v for k, v in msg.items() if k not in ("tool_calls", "function_call")}
+        else:
+            cleaned_msg = dict(msg)
 
         if isinstance(content, str):
-            new_content = _clean_text_content(content)
+            new_content = _clean_text_content(content, scrub_fake_text)
         elif isinstance(content, list):
-            new_content = _clean_list_content(content)
+            new_content = _clean_list_content(content, scrub_fake_text)
         else:
             new_content = content
 
@@ -182,11 +211,11 @@ def clean_history_for_main_model(
     return out
 
 
-def _clean_text_content(text: str) -> str:
-    """Strip Agent Eyes hints + scrub pseudo tool-call fragments from text."""
+def _clean_text_content(text: str, scrub_fake_text: bool) -> str:
+    """Strip Agent Eyes hints + (optionally) scrub pseudo tool-call fragments."""
     if not text:
         return text
-    # Drop whole-line [Agent Eyes] progress hints.
+    # Drop whole-line [Agent Eyes] progress hints (always — never conversation).
     out = _AGENT_EYES_HINT_RE.sub("", text)
     out = _AGENT_EYES_HINT_INLINE_RE.sub("", out)
     # If what remains contains a pseudo tool-call protocol fragment, replace the
@@ -194,14 +223,14 @@ def _clean_text_content(text: str) -> str:
     # half-removed <tool_call> body could re-induce the model. We only do this
     # when the fragment is unambiguous (the guard's structural patterns), so a
     # clean prose answer that merely mentions "bash" is untouched.
-    if len(out) >= _MIN_SCRUB_LEN:
+    if scrub_fake_text and len(out) >= _MIN_SCRUB_LEN:
         v = detect_pseudo_tool_call(out)
         if v.blocked:
             return _SCRUBBED_NOTE
     return out
 
 
-def _clean_list_content(content: list[Any]) -> list[Any]:
+def _clean_list_content(content: list[Any], scrub_fake_text: bool) -> list[Any]:
     """Clean a multipart content list: drop image blocks, clean text parts.
 
     Old image_url blocks in history are dropped (the current turn's images are
@@ -219,7 +248,7 @@ def _clean_list_content(content: list[Any]) -> list[Any]:
             if btype in ("text", "input_text", "output_text"):
                 t = block.get("text")
                 if isinstance(t, str):
-                    cleaned = _clean_text_content(t)
+                    cleaned = _clean_text_content(t, scrub_fake_text)
                     if cleaned:
                         nb = dict(block)
                         nb["text"] = cleaned
@@ -229,7 +258,7 @@ def _clean_list_content(content: list[Any]) -> list[Any]:
             else:
                 out.append(block)
         elif isinstance(block, str):
-            cleaned = _clean_text_content(block)
+            cleaned = _clean_text_content(block, scrub_fake_text)
             if cleaned:
                 out.append(cleaned)
         else:

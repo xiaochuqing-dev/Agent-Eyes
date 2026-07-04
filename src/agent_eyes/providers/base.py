@@ -35,13 +35,22 @@ class ProviderError(Exception):
 
 @dataclass
 class ProviderCallResult:
-    """Non-streaming result from a provider call."""
+    """Non-streaming result from a provider call.
+
+    ``tool_calls`` / ``function_call`` carry a *real* structured tool call the
+    main model returned (the agent client's protocol). They are kept separate
+    from ``content`` so the gateway can forward them verbatim instead of
+    treating them as prose to text-guard.
+    """
 
     content: str
     reasoning: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
     finish_reason: str | None = None
+    # Structured tool-call protocol fields (real tool calls, passthrough).
+    tool_calls: Any = None
+    function_call: Any = None
 
     @property
     def prompt_tokens(self) -> int:
@@ -104,6 +113,22 @@ def _extract_content(data: dict[str, Any]) -> tuple[str, str | None, str | None]
             b.get("text", "") if isinstance(b, dict) else str(b) for b in content
         )
     return str(content), (str(reasoning) if reasoning else None), finish
+
+
+def _extract_tool_fields(data: dict[str, Any]) -> tuple[Any, Any]:
+    """Return (tool_calls, function_call) from a non-stream response message.
+
+    These are REAL structured tool calls (the agent client's protocol). Returned
+    verbatim so the gateway can forward them. Empty/None when the model did not
+    make a tool call.
+    """
+    choices = data.get("choices") or []
+    if not choices:
+        return None, None
+    msg = (choices[0].get("message") or {})
+    tc = msg.get("tool_calls")
+    fc = msg.get("function_call")
+    return tc if tc else None, fc if fc else None
 
 
 def _extract_thinking_text(thinking: Any) -> str | None:
@@ -174,12 +199,15 @@ class BaseProvider:
         self._raise_for_status(resp)
         data = resp.json()
         content, reasoning, finish = _extract_content(data)
+        tool_calls, function_call = _extract_tool_fields(data)
         return ProviderCallResult(
             content=content,
             reasoning=reasoning,
             finish_reason=finish,
             usage=_extract_usage(data),
             raw=data,
+            tool_calls=tool_calls,
+            function_call=function_call,
         )
 
     # ------------------------------------------------------------------
@@ -263,6 +291,9 @@ def _extract_delta(evt: dict[str, Any]) -> dict[str, Any] | None:
     """Normalize a streaming SSE event into a small delta dict.
 
     Keeps reasoning_content / reasoning / thinking + content + usage + finish.
+    Also forwards ``tool_calls`` / ``function_call`` when present — those are
+    REAL structured tool calls (the agent client's protocol) and must reach the
+    gateway untouched.
     """
     choices = evt.get("choices") or []
     out: dict[str, Any] = {}
@@ -279,6 +310,13 @@ def _extract_delta(evt: dict[str, Any]) -> dict[str, Any] | None:
         )
         if reasoning:
             out["reasoning"] = reasoning
+        # Structured tool-call protocol fields: pass through verbatim.
+        tc = delta.get("tool_calls")
+        if tc:
+            out["tool_calls"] = tc
+        fc = delta.get("function_call")
+        if fc:
+            out["function_call"] = fc
         fr = choice.get("finish_reason")
         if fr:
             out["finish_reason"] = fr

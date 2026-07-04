@@ -68,9 +68,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     settings = get_settings(reload=True)
     host = args.host or settings.local_host
     port = args.port or settings.local_port
+    # Optional per-run tool-mode override (persists for this process only).
+    if getattr(args, "tool_mode", None):
+        from ..core.tool_guard import normalize_tool_mode
+        settings.tool_mode = normalize_tool_mode(args.tool_mode)
     _print(f"[Agent Eyes] 启动本地网关: http://{host}:{port}/v1")
     _print(f"[Agent Eyes] 本地 Model: {settings.local_model}")
     _print(f"[Agent Eyes] 视觉识别强度: {settings.vision_level}")
+    _print(f"[Agent Eyes] 工具模式: {settings.tool_mode}")
     _print("[Agent Eyes] 按 Ctrl+C 停止。")
     try:
         run(host=host, port=port)
@@ -238,6 +243,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="启动本地网关")
     s.add_argument("--host", default=None)
     s.add_argument("--port", type=int, default=None)
+    s.add_argument(
+        "--tool-mode",
+        default=None,
+        choices=["passthrough", "block_fake_text_only", "disabled"],
+        help="工具处理模式 (默认 block_fake_text_only: 透传真实工具调用+拦截伪工具文本)",
+    )
     s.set_defaults(func=cmd_serve)
 
     c = sub.add_parser("config", help="查看配置摘要 (不显示完整 Key)")

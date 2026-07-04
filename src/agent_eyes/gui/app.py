@@ -509,18 +509,28 @@ class AgentEyesApp:
             wraplength=int(640 * self._font_scale),
         ).pack(anchor="w", pady=(0, 10))
 
-        bf = ttk.LabelFrame(f, text="进度提示 / 日志模式", padding=10)
+        bf = ttk.LabelFrame(f, text="进度提示 / 日志模式 / 工具模式", padding=10)
         bf.pack(fill="x", pady=4)
         self.progress_mode = tk.StringVar(value=PROGRESS_COMPACT)
         self.log_mode = tk.StringVar(value=LOG_SAFE)
+        from ..core.tool_guard import (
+            ALL_TOOL_MODES,
+            DEFAULT_TOOL_MODE,
+        )
+        self.tool_mode = tk.StringVar(value=DEFAULT_TOOL_MODE)
         self._combo(bf, "进度提示 (图文请求):", self.progress_mode, list(ALL_PROGRESS_MODES), 0)
         self._combo(bf, "日志模式:", self.log_mode, list(ALL_LOG_MODES), 1)
+        self._combo(bf, "工具模式:", self.tool_mode, list(ALL_TOOL_MODES), 2)
         ttk.Label(
             bf,
-            text="safe=仅元数据 | debug=+视觉上下文 | full=+完整请求响应 (含敏感信息, 慎用)",
+            text=(
+                "safe=仅元数据 | debug=+视觉上下文 | full=+完整请求响应 (含敏感信息, 慎用)\n"
+                "工具模式: block_fake_text_only=透传真实工具调用+拦截伪工具文本(默认/推荐ZCode·Codex) | "
+                "passthrough=全透传 | disabled=禁用所有工具(纯聊天/视觉问答)"
+            ),
             style="Muted.TLabel",
             wraplength=int(640 * self._font_scale),
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         pf = ttk.LabelFrame(f, text="隐私 (默认全关，最安全)", padding=10)
         pf.pack(fill="x", pady=4)
@@ -669,6 +679,7 @@ class AgentEyesApp:
 
         self.progress_mode.set(s.progress_mode)
         self.log_mode.set(s.log_mode)
+        self.tool_mode.set(getattr(s, "tool_mode", "block_fake_text_only"))
         self.save_full_prompt.set(s.save_full_prompt)
         self.save_images.set(s.save_images)
         self.save_full_response.set(s.save_full_response)
@@ -689,6 +700,7 @@ class AgentEyesApp:
             f"主模型:   {s.main.provider} / {s.main.model}",
             f"视觉识别强度: {s.vision_level}  (detail={b.provider_detail}, preset={b.prompt_preset}, max_output={b.max_vision_output})",
             f"进度提示: {s.progress_mode} | 日志模式: {s.log_mode}",
+            f"工具模式: {getattr(s, 'tool_mode', 'block_fake_text_only')}",
             f"视觉网络: {describe_net_mode(s.vision)}",
             f"主模型网络: {describe_net_mode(s.main)}",
             f"预算: soft={s.budget.soft_budget} hard={s.budget.hard_budget} CNY",
@@ -716,6 +728,8 @@ class AgentEyesApp:
         s.set_vision_level(self.vision_level.get())
         s.progress_mode = self.progress_mode.get()
         s.log_mode = self.log_mode.get()
+        from ..core.tool_guard import normalize_tool_mode
+        s.tool_mode = normalize_tool_mode(self.tool_mode.get())
         s.save_full_prompt = bool(self.save_full_prompt.get())
         s.save_images = bool(self.save_images.get())
         s.save_full_response = bool(self.save_full_response.get())

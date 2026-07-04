@@ -25,6 +25,12 @@ def shape_non_stream(resp: RoutedResponse, model_name: str) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": resp.content or ""}
     if resp.reasoning:
         message["reasoning_content"] = resp.reasoning
+    # Forward real structured tool calls (the agent client's protocol). These
+    # are kept separate from content and never routed through the text guard.
+    if getattr(resp, "tool_calls", None):
+        message["tool_calls"] = resp.tool_calls
+    if getattr(resp, "function_call", None):
+        message["function_call"] = resp.function_call
     return {
         "id": _chat_id(),
         "object": "chat.completion",
@@ -58,12 +64,19 @@ def stream_chunk(
     reasoning: str | None = None,
     finish_reason: str | None = None,
     usage: dict[str, int] | None = None,
+    tool_calls: Any = None,
+    function_call: Any = None,
 ) -> dict[str, Any]:
     delta: dict[str, Any] = {}
     if reasoning is not None:
         delta["reasoning_content"] = reasoning
     if content is not None:
         delta["content"] = content
+    # Forward real structured tool calls on the delta (agent client protocol).
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
+    if function_call is not None:
+        delta["function_call"] = function_call
     chunk: dict[str, Any] = {
         "id": _chat_id(),
         "object": "chat.completion.chunk",
