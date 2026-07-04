@@ -453,6 +453,31 @@ def guard_stream(
             return True
         return False
 
+    def _flush_buffered_content() -> Iterator[dict[str, Any]]:
+        """Flush the buffered content (with a final pseudo-tool-call check).
+
+        Called when a lifecycle signal (finish_reason / usage / structured
+        tool_calls) arrives WHILE content is still buffered, and again at stream
+        end. This guarantees buffered content is emitted BEFORE any finish_reason
+        delta — otherwise clients that close the stream on finish_reason would
+        drop the trailing content (the "stuck at 正在交给主模型分析" symptom for
+        short vision-Q&A answers that never reach the 512-char inspect window).
+        """
+        if not state.buffer:
+            return
+        joined = "".join(state.buffer)
+        v = detect_pseudo_tool_call(joined)
+        if v.blocked:
+            yield from _emit_notice_once("pattern_match")
+            return
+        # Commit clean: the buffered text is safe to emit.
+        state.decided = True
+        state.blocked = False
+        state.tail = joined[-_STREAM_TAIL_KEEP:]
+        state.buffer = []
+        state.buffered_len = 0
+        yield {"content": joined}
+
     for delta in deltas:
         # A structured tool_calls / function_call field is a REAL tool call.
         # Forward the whole delta untouched; only its content text (if any) is
@@ -470,9 +495,25 @@ def guard_stream(
         # content on the same delta by routing it through the normal path below;
         # the structured field itself is re-attached to the emitted delta.
         if has_structured and not has_content:
-            # Pure structured tool-call delta: forward as-is, nothing to guard.
+            # Pure structured tool-call delta. BUT if content is still buffered
+            # from earlier, flush it first so it isn't stranded behind this
+            # structured/lifecycle delta.
+            if not state.decided and state.buffer:
+                yield from _flush_buffered_content()
             yield delta
             continue
+
+        # A lifecycle delta with NO content (finish_reason / usage only) must
+        # NOT be forwarded while content is still buffered — that would emit
+        # finish_reason before the buffered content, and clients that close the
+        # stream on finish_reason would drop the answer. Flush first.
+        if (
+            not has_content
+            and not state.decided
+            and state.buffer
+            and ("finish_reason" in delta or "usage" in delta)
+        ):
+            yield from _flush_buffered_content()
 
         if state.decided:
             if state.blocked:
@@ -554,10 +595,19 @@ def guard_stream(
                 out["content"] = joined
                 yield out
                 continue
-            # Still buffering: emit reasoning/usage/finish/structured on this
-            # delta (if any) but hold the content back.
+            # Still buffering: hold content back. BUT if this delta also carries
+            # a lifecycle signal (finish_reason / usage), we must flush the
+            # buffered content BEFORE emitting that signal — otherwise the
+            # finish_reason reaches the client while the answer is still
+            # stranded in our buffer (the "stuck at 正在交给主模型分析"
+            # symptom for short answers). Reasoning-only deltas still pass
+            # through immediately (the thinking stream stays live).
             rest = {k: v for k, v in delta.items() if k != "content"}
             if rest:
+                if not state.decided and state.buffer and (
+                    "finish_reason" in rest or "usage" in rest
+                ):
+                    yield from _flush_buffered_content()
                 yield rest
             continue
 

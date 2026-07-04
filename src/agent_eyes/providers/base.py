@@ -180,6 +180,22 @@ class BaseProvider:
         ):
             if k in kw and kw[k] is not None:
                 payload[k] = kw[k]
+        # Forward tool / function protocol fields so agent clients (ZCode /
+        # Codex) keep their tool-calling capability. The Router already gated
+        # these by tool_mode (they are stripped upstream in disabled mode), so
+        # anything present here is meant to reach the main model. Without this
+        # the provider never sees ``tools`` and can only emit fake tool-call
+        # TEXT ("Tool: ls Arguments: ...") instead of structured tool_calls.
+        for k in (
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "functions",
+            "function_call",
+            "web_search_options",
+        ):
+            if k in kw and kw[k] is not None:
+                payload[k] = kw[k]
         return payload
 
     # ------------------------------------------------------------------
