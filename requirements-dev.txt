@@ -1,0 +1,4 @@
+# 开发依赖（打包 / 测试用）
+# 运行时不需要安装这些，仅开发与构建时需要。
+# 用法: python -m pip install -r requirements-dev.txt
+pyinstaller>=6.0

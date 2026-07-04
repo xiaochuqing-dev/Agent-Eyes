@@ -78,15 +78,19 @@ Agent Eyes 本地网关  (http://127.0.0.1:8866/v1)
 
 ```bash
 # 1. 克隆 / 解压项目
-cd agent-eyes
+git clone https://github.com/xiaochuqing-dev/Agent-Eyes.git
+cd Agent-Eyes
 
-# 2. 安装依赖
+# 2. 安装运行时依赖
 python -m pip install -r requirements.txt
 # 或可编辑安装（同时注册 agent-eyes 命令）
 python -m pip install -e .
+
+# 3.（可选）安装开发依赖：打包 exe / 跑测试时需要
+python -m pip install -r requirements-dev.txt
 ```
 
-依赖：`fastapi`、`uvicorn`、`httpx`、`Pillow`。GUI 使用 Python 自带的 `tkinter`（通常已随 Python 安装）。
+依赖：`fastapi`、`uvicorn`、`httpx`、`Pillow`。GUI 使用 Python 自带的 `tkinter`（通常已随 Python 安装）。开发依赖（`requirements-dev.txt`）：`pyinstaller`（仅打包 exe 时需要）。
 
 ## 6. 快速开始
 
@@ -176,7 +180,7 @@ CLI 与 GUI 调用**同一套 Core 逻辑**。`extract` 支持 `--vision-level l
 scripts\build-exe.bat
 
 # 方式二：命令行
-python -m pip install pyinstaller
+python -m pip install -r requirements-dev.txt   # 安装 pyinstaller
 python -m PyInstaller AgentEyes.spec --noconfirm
 ```
 
