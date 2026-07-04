@@ -826,12 +826,29 @@ class Router:
                         delta = {k: v for k, v in delta.items() if k != "reasoning"}
                     yield delta
             except ProviderError as exc:
+                cause = exc.__cause__ or exc
+                self.logger.debug(
+                    "main_stream_provider_error "
+                    f"kind={exc.kind} type={type(cause).__name__} detail={cause}"
+                )
                 self._log_main(pt, ct, had_images, success=False, error=str(exc), kind=exc.kind)
                 yield {"error": str(exc), "error_kind": exc.kind}
                 return
             except Exception as exc:  # noqa: BLE001
-                self._log_main(pt, ct, had_images, success=False, error=str(exc), kind="stream_error")
-                yield {"error": f"流式处理失败: {type(exc).__name__}", "error_kind": "stream_error"}
+                self.logger.debug(
+                    "main_stream_unexpected_error "
+                    f"type={type(exc).__name__} detail={exc}"
+                )
+                message = "主模型流式输出中断，请重试。错误类型：provider_stream_error"
+                self._log_main(
+                    pt,
+                    ct,
+                    had_images,
+                    success=False,
+                    error=message,
+                    kind="provider_stream_error",
+                )
+                yield {"error": message, "error_kind": "provider_stream_error"}
                 return
             self._log_main(pt, ct, had_images, success=True)
 

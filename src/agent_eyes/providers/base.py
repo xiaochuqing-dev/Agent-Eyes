@@ -261,15 +261,21 @@ class BaseProvider:
                             yield delta
         except httpx.HTTPError as exc:
             raise ProviderError(
-                safe_error(f"流式连接 {self.prov.provider} 失败", exc),
+                "上游模型流式输出中断，请重试。",
                 status=502,
-                kind="connection_error",
+                kind="provider_stream_error",
             ) from exc
 
     # ------------------------------------------------------------------
     def _raise_for_status(self, resp: httpx.Response) -> None:
         if resp.status_code < 400:
             return
+        # ``client.stream()`` returns an unread response. Accessing ``json()``,
+        # ``text`` or ``content`` before consuming it raises ResponseNotRead and
+        # masks the actual upstream HTTP error. Consume error bodies while the
+        # response context is still open; successful streams remain incremental.
+        if not resp.is_stream_consumed:
+            resp.read()
         # Try to read a structured OpenAI-style error body. Many providers
         # return JSON; some return HTML (e.g. a 404 page) which we must NOT
         # surface verbatim into the user's error message.

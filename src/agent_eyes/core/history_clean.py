@@ -54,15 +54,15 @@ from .tool_guard import (
 # Markers for Agent Eyes' own internal progress hints. These are short stage
 # notices the gateway streams to the client so the user sees activity; they
 # must NOT be fed back to the main model as if they were conversation content.
-# We match a leading "[Agent Eyes]" tag (with optional surrounding whitespace)
-# on a line, anywhere in a message's text.
+# We match both the normal progress tag and the legacy error tag on a line,
+# anywhere in a message's text.
 _AGENT_EYES_HINT_RE = re.compile(
-    r"^\s*\[Agent Eyes\][^\n]*\n?",
+    r"^[ \t]*\[Agent Eyes(?: 错误)?\][^\n]*(?:\n|$)",
     re.MULTILINE,
 )
 # Also catch progress hints that landed mid-message (after a newline).
 _AGENT_EYES_HINT_INLINE_RE = re.compile(
-    r"\n\s*\[Agent Eyes\][^\n]*",
+    r"\n[ \t]*\[Agent Eyes(?: 错误)?\][^\n]*",
 )
 
 # The visual-context block header the pipeline injects. Any system message
@@ -168,6 +168,7 @@ def clean_history_for_main_model(
             continue
 
         content = msg.get("content")
+        contained_internal_hint = _contains_agent_eyes_hint(content)
 
         # Assistant turns carrying structured tool_calls / function_call fields:
         # in disabled mode drop the fields, keep the prose (cleaned below). In
@@ -199,6 +200,8 @@ def clean_history_for_main_model(
             role == "assistant"
             and (new_content == "" or new_content == [] or new_content is None)
         ):
+            if contained_internal_hint:
+                continue
             cleaned_msg["content"] = _SCRUBBED_NOTE
             out.append(cleaned_msg)
             continue
@@ -228,6 +231,21 @@ def _clean_text_content(text: str, scrub_fake_text: bool) -> str:
         if v.blocked:
             return _SCRUBBED_NOTE
     return out
+
+
+def _contains_agent_eyes_hint(content: Any) -> bool:
+    """Return whether content contains gateway-only progress/error text."""
+    if isinstance(content, str):
+        return _AGENT_EYES_HINT_RE.search(content) is not None
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, str) and _AGENT_EYES_HINT_RE.search(block):
+                return True
+            if isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str) and _AGENT_EYES_HINT_RE.search(text):
+                    return True
+    return False
 
 
 def _clean_list_content(content: list[Any], scrub_fake_text: bool) -> list[Any]:
