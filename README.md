@@ -213,6 +213,10 @@ Model:    agent-eyes-main-vision
 2. 在客户端的"自定义模型 / 自定义 Provider / OpenAI-compatible"配置里填入上面的 Base URL / API Key / Model。
 3. 照常发文字、发图片、发图文请求。纯文字透明转发；图文自动走视觉预处理。
 
+默认 `progress_mode = "compact"`：普通纯文本、工具结果回传和 Agent 内部续跑不会输出 Agent Eyes 状态；新图片处理与图片缓存复用只显示必要提示。调试时可改为 `verbose`，完全静默正常状态可用 `silent`。
+
+当前轮只要包含图片附件，就会按图片 hash 调用视觉模型或复用该图片绑定的视觉上下文；缓存命中不会被误判为纯文本。无图时仅在用户明确追问上一张图片时复用旧视觉上下文。
+
 ### Codex 接入说明（V1.1）
 
 Codex 桌面版 / Codex CLI 调用自定义模型时使用 **Responses API**（`POST /v1/responses`），而非 Chat Completions。Agent Eyes V1.1 已新增 `/v1/responses` 兼容层，Codex 可像 ZCode 一样接入：

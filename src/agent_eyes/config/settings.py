@@ -46,9 +46,21 @@ LOG_FULL = "full"
 ALL_LOG_MODES = (LOG_SAFE, LOG_DEBUG, LOG_FULL)
 
 # Progress hint modes (spec section 12).
+PROGRESS_SILENT = "silent"
 PROGRESS_COMPACT = "compact"
+PROGRESS_VERBOSE = "verbose"
 PROGRESS_OFF = "off"
-ALL_PROGRESS_MODES = (PROGRESS_COMPACT, PROGRESS_OFF)
+ALL_PROGRESS_MODES = (PROGRESS_SILENT, PROGRESS_COMPACT, PROGRESS_VERBOSE)
+
+
+def normalize_progress_mode(value: object) -> str:
+    """Normalize progress configuration while preserving the legacy off alias."""
+    mode = str(value or PROGRESS_COMPACT).strip().lower()
+    if mode == PROGRESS_OFF:
+        return PROGRESS_SILENT
+    if mode in ALL_PROGRESS_MODES:
+        return mode
+    return PROGRESS_COMPACT
 
 
 def _mask(key: str | None) -> str:
@@ -224,7 +236,9 @@ class Settings:
             s.vision_level = LEVEL_STANDARD
 
         beh = data.get("behavior", {}) or {}
-        s.progress_mode = beh.get("progress_mode", s.progress_mode)
+        s.progress_mode = normalize_progress_mode(
+            beh.get("progress_mode", s.progress_mode)
+        )
         s.log_mode = beh.get("log_mode", s.log_mode)
         s.save_full_prompt = bool(beh.get("save_full_prompt", s.save_full_prompt))
         s.save_images = bool(beh.get("save_images", s.save_images))
@@ -292,7 +306,7 @@ class Settings:
         if "vision_level" in patch:
             self.set_vision_level(patch["vision_level"])
         if "progress_mode" in patch:
-            self.progress_mode = patch["progress_mode"]
+            self.progress_mode = normalize_progress_mode(patch["progress_mode"])
         if "log_mode" in patch:
             self.log_mode = patch["log_mode"]
         if "tool_mode" in patch:

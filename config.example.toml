@@ -47,7 +47,8 @@ net_mode = "direct"
 manual_proxy = ""
 
 [behavior]
-# 进度提示：compact (默认, 图文请求显示极简进度) | off
+# 进度提示：silent (仅错误) | compact (默认，仅图文阶段) | verbose (调试详细状态)
+# 旧值 off 仍兼容，等同于 silent。
 progress_mode = "compact"
 # 日志模式：safe (默认, 仅元数据) | debug (+视觉上下文) | full (+完整请求响应, 含敏感信息, 慎用)
 log_mode = "safe"

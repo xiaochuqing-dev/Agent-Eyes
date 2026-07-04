@@ -303,14 +303,19 @@ def test_scenario_4_reupload_same_image():
     v1 = _vision_called(vh)
 
     # Turn 2: re-upload the SAME image bytes (same data URL -> same hash).
-    router.handle({"model": "agent-eyes-main-vision",
-                   "messages": [_user_img_msg("再看一次这张图", url)]})
+    resp2 = router.handle({"model": "agent-eyes-main-vision",
+                           "messages": [_user_img_msg("下一步呢？", url)]})
     v2 = _vision_called(vh)
 
     # Cache hit means the vision PROVIDER is not called a second time, even
     # though the pipeline "ran" (it found the cached packet).
     R.check("vision provider只调用1次(缓存命中)", v2 == v1, f"t1={v1} t2={v2}")
     R.check("main被调用2次", _main_called(mh) == 2, f"实际 {_main_called(mh)}")
+    R.check("当前轮缓存图仍计为有图", resp2.had_images is True)
+    injected = [m for m in (mh["p"].last_messages or [])
+                if isinstance(m, dict) and m.get("role") == "system"
+                and "视觉上下文" in str(m.get("content", ""))]
+    R.check("当前轮缓存图复用视觉上下文", len(injected) == 1, str(injected))
 
 
 # ---------------------------------------------------------------------------
@@ -354,13 +359,8 @@ def test_scenario_6_stream_plain_text_no_vision_progress():
 
     R.check("vision调用次数未增加", _vision_called(vh) == v1, f"t1={v1} t2={_vision_called(vh)}")
     progress_chunks = [c for c in chunks if "progress" in c]
-    # Phase 1 fix: plain-text turns DO get early route/text stage hints (problem
-    # 3 first-turn feedback), but must NOT get any VISION-stage hint (no vision
-    # call, no cache reuse, no image detection).
-    vision_progress = [c for c in progress_chunks
-                       if any(k in c.get("progress", "") for k in ("视觉", "图片", "缓存视觉", "复用缓存视觉", "已检测到新图片"))]
-    R.check("无视觉阶段进度提示", len(vision_progress) == 0,
-            f"出现 {len(vision_progress)} 条: {vision_progress}")
+    R.check("compact纯文本无Agent Eyes进度", len(progress_chunks) == 0,
+            f"出现 {len(progress_chunks)} 条: {progress_chunks}")
     R.check("有内容输出", any("content" in c for c in chunks))
 
 
@@ -418,13 +418,14 @@ def test_scenario_8_zcode_reattaches_old_image_plain_text():
             f"t1={v1} t2={_vision_called(vh)}")
     R.check("main被调用(第2次)", _main_called(mh) == 2, f"实际 {_main_called(mh)}")
     R.check("无错误", resp2.error is None, str(resp2.error))
-    R.check("had_images=False(旧图不算新图)", resp2.had_images is False)
+    R.check("当前轮附件命中缓存仍算有图", resp2.had_images is True)
     R.check("vision_used=False", resp2.vision_used is False)
-    # No visual context must be injected into a plain-text follow-up.
+    # Current-turn attachment presence wins over wording: reuse its exact hash.
     injected = [m for m in (mh["p"].last_messages or [])
                 if isinstance(m, dict) and m.get("role") == "system"
                 and "视觉上下文" in str(m.get("content", ""))]
-    R.check("未注入旧视觉上下文", len(injected) == 0, f"注入了 {len(injected)} 条")
+    R.check("当前轮缓存图已注入精确视觉上下文", len(injected) == 1,
+            f"注入了 {len(injected)} 条")
     # The re-attached stale image blocks must be stripped before the main call.
     sent_imgs = sum(
         1 for m in (mh["p"].last_messages or [])
@@ -461,7 +462,7 @@ def test_scenario_9_zcode_reattaches_old_image_reference():
             f"t1={v1} t2={_vision_called(vh)}")
     R.check("main被调用(第2次)", _main_called(mh) == 2, f"实际 {_main_called(mh)}")
     R.check("无错误", resp2.error is None, str(resp2.error))
-    R.check("had_images=False", resp2.had_images is False)
+    R.check("had_images=True", resp2.had_images is True)
     R.check("vision_used=False", resp2.vision_used is False)
     injected = [m for m in (mh["p"].last_messages or [])
                 if isinstance(m, dict) and m.get("role") == "system"
@@ -471,10 +472,10 @@ def test_scenario_9_zcode_reattaches_old_image_reference():
 
 # ---------------------------------------------------------------------------
 # Scenario 10 (hash-dedupe, streaming): ZCode re-attaches old image + plain
-# text -> no vision progress, vision not called.
+# text -> cached-current-image progress, vision not called.
 # ---------------------------------------------------------------------------
 def test_scenario_10_stream_zcode_reattaches_old_image():
-    print("[场景10] 流式：ZCode 重塞旧图 + 普通文本：无视觉进度，不调 vision")
+    print("[场景10] 流式：ZCode 重塞旧图 + 普通文本：复用缓存，不调 vision")
     router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="流式主模型回答。")
     url = _img_url(_PNG_A)
     list(router.handle_stream({"model": "agent-eyes-main-vision", "stream": True,
@@ -494,11 +495,10 @@ def test_scenario_10_stream_zcode_reattaches_old_image():
 
     R.check("vision调用次数未增加", _vision_called(vh) == v1,
             f"t1={v1} t2={_vision_called(vh)}")
-    # Phase 1 fix: plain-text turns get route/text stage hints but NO vision hint.
-    vision_progress = [c for c in chunks if "progress" in c
-                       and any(k in c.get("progress", "") for k in ("视觉", "图片", "缓存视觉", "已检测到新图片"))]
-    R.check("无视觉阶段进度提示", len(vision_progress) == 0,
-            f"出现 {len(vision_progress)} 条: {vision_progress}")
+    reuse_progress = [c for c in chunks if "progress" in c
+                      and "复用当前图片" in c.get("progress", "")]
+    R.check("有当前图片缓存复用提示", len(reuse_progress) == 1,
+            f"出现 {len(reuse_progress)} 条: {reuse_progress}")
     R.check("有内容输出", any("content" in c for c in chunks))
 
 
@@ -559,6 +559,56 @@ def test_scenario_12_multiturn_plain_project_chat():
         R.check(f"第{i}轮未注入旧视觉上下文", len(injected) == 0, f"注入了 {len(injected)} 条")
 
 
+def test_scenario_13_cached_hash_attachment_reference():
+    print("[场景13] 当前轮以image_hash引用缓存图：精确复用，不重调vision")
+    router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="缓存图回答。")
+    router.handle({
+        "model": "agent-eyes-main-vision",
+        "messages": [_user_img_msg("请描述这张图", _img_url(_PNG_A))],
+    })
+    vision_calls = _vision_called(vh)
+    image_hash = router.pipeline.last_image_hashes[0]
+
+    response = router.handle({
+        "model": "agent-eyes-main-vision",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "再说一次"},
+                {"type": "image", "image_hash": image_hash},
+            ],
+        }],
+    })
+    R.check("hash引用未重调vision", _vision_called(vh) == vision_calls)
+    R.check("hash引用仍调用主模型", _main_called(mh) == 2, str(_main_called(mh)))
+    R.check("hash引用无错误", response.error is None, str(response.error))
+    R.check("hash引用仍计为有图", response.had_images is True)
+    injected = [m for m in (mh["p"].last_messages or [])
+                if isinstance(m, dict) and m.get("role") == "system"
+                and "视觉上下文" in str(m.get("content", ""))]
+    R.check("hash引用复用精确上下文", len(injected) == 1, str(injected))
+
+
+def test_scenario_14_current_image_cache_binding_missing():
+    print("[场景14] 当前轮缓存图绑定缺失：明确报错，不降级纯文本")
+    router, vh, mh = _make_router(vision_text=_packet_json("一张截图"), main_text="回答。")
+    url = _img_url(_PNG_A)
+    router.handle({
+        "model": "agent-eyes-main-vision",
+        "messages": [_user_img_msg("请描述这张图", url)],
+    })
+    main_calls = _main_called(mh)
+    router.pipeline.context_by_hash.clear()
+
+    response = router.handle({
+        "model": "agent-eyes-main-vision",
+        "messages": [_user_img_msg("再说一次", url)],
+    })
+    R.check("缓存绑定缺失返回image_error", response.error_kind == "image_error")
+    R.check("缓存绑定缺失错误清晰", "缓存视觉上下文缺失" in (response.error or ""), response.error or "")
+    R.check("缓存绑定缺失不调用主模型", _main_called(mh) == main_calls)
+
+
 def main() -> int:
     print("Agent Eyes — 离线多轮图片路由测试 (不调用任何真实 API)")
     print()
@@ -585,6 +635,10 @@ def main() -> int:
     test_scenario_11_new_image_after_prior()
     print()
     test_scenario_12_multiturn_plain_project_chat()
+    print()
+    test_scenario_13_cached_hash_attachment_reference()
+    print()
+    test_scenario_14_current_image_cache_binding_missing()
     # cleanup temp log
     p = Path(__file__).resolve().parent / "_offline_multiturn_usage.jsonl"
     if p.exists():

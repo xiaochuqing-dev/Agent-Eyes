@@ -16,7 +16,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-from ..config.settings import Settings
+from ..config.settings import (
+    PROGRESS_COMPACT,
+    PROGRESS_VERBOSE,
+    Settings,
+    normalize_progress_mode,
+)
 from ..core.cost import CallCost, CostTracker
 from ..core.privacy import PrivacyGate
 from ..core.history_clean import clean_history_for_main_model
@@ -45,8 +50,8 @@ from ..providers.main_provider import make_main_provider
 from ..providers.vision_provider import make_vision_provider
 from ..utils.image import (
     extract_user_text_from_content,
-    find_image_blocks_in_last_user_message,
     resolve_all_images,
+    scan_last_user_image_attachments,
 )
 
 
@@ -89,6 +94,60 @@ class Router:
     def tool_mode(self) -> str:
         """The active tool-handling mode (see tool_guard.ALL_TOOL_MODES)."""
         return normalize_tool_mode(getattr(self.settings, "tool_mode", DEFAULT_TOOL_MODE))
+
+    def _progress_verbose(self) -> bool:
+        return normalize_progress_mode(self.settings.progress_mode) == PROGRESS_VERBOSE
+
+    def _progress_visual(self) -> bool:
+        return normalize_progress_mode(self.settings.progress_mode) in (
+            PROGRESS_COMPACT,
+            PROGRESS_VERBOSE,
+        )
+
+    def _log_route_state(
+        self,
+        messages: list[dict[str, Any]],
+        scan,
+        cls,
+        *,
+        route_decision: str,
+        reused_hashes: list[str] | None = None,
+        progress_emitted: bool = False,
+        status_suppressed: bool = False,
+    ) -> None:
+        """Write safe route metadata without message, URL, or file-path content."""
+        last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+        last_role = str(last.get("role") or "")
+        is_tool_result_turn = last_role in ("tool", "function")
+        is_internal_continue = is_tool_result_turn or bool(last.get("tool_calls"))
+        short = lambda values: ",".join(str(value)[:12] for value in values) or "-"
+        self.logger.debug(
+            "route_state "
+            f"current_turn_images_count="
+            f"{len(scan.blocks) + len(scan.reference_hashes) + len(scan.unsupported_types)} "
+            f"attachment_types={','.join(scan.source_types) or '-'} "
+            f"current_turn_image_hashes={short(cls.all_last_user_hashes)} "
+            f"new_image_hashes={short(cls.new_hashes)} "
+            f"cached_current_image_hashes={short(cls.known_hashes)} "
+            f"reused_visual_context_hashes={short(reused_hashes or [])} "
+            f"route_decision={route_decision} "
+            f"progress_emitted={str(progress_emitted).lower()} "
+            f"is_tool_result_turn={str(is_tool_result_turn).lower()} "
+            f"is_internal_agent_continue_turn={str(is_internal_continue).lower()} "
+            f"status_suppressed={str(status_suppressed).lower()}"
+        )
+
+    def _merge_hash_references(self, scan, cls) -> list[str]:
+        """Classify explicit hash-only image references against bound contexts."""
+        missing: list[str] = []
+        for image_hash in scan.reference_hashes:
+            if image_hash not in cls.all_last_user_hashes:
+                cls.all_last_user_hashes.append(image_hash)
+            if self.pipeline.reuse_context_for_hashes([image_hash]) is None:
+                missing.append(image_hash)
+            elif image_hash not in cls.known_hashes:
+                cls.known_hashes.append(image_hash)
+        return missing
 
     def _main_provider(self, timeout: float | None = None):
         to = timeout if timeout is not None else self.settings.main_timeout
@@ -234,16 +293,27 @@ class Router:
         preset_name = preset_name_for(ROUTE_DIRECT, binding.level)
         system_prompt = get_preset(preset_name)
         user_text = _collect_user_text(messages)
+        scan = scan_last_user_image_attachments(messages)
+        if scan.unsupported_types or scan.reference_hashes:
+            return RoutedResponse(
+                content="",
+                model=str(request.get("model") or ""),
+                error="检测到图片附件，但当前附件结构缺少可读取的图片来源。",
+                error_kind="image_error",
+                had_images=True,
+                vision_used=False,
+                response_mode=ROUTE_DIRECT,
+            )
         # Direct route: only resolve images from the CURRENT turn so stale
         # history images are not re-fetched on every follow-up. The vision
         # model is still called either way (direct's defined behavior).
-        had_images = bool(find_image_blocks_in_last_user_message(messages))
+        had_images = bool(scan.blocks)
 
         # Resolve images if present (direct mode still passes them to vision).
         images = []
         if had_images:
             try:
-                images = resolve_all_images(find_image_blocks_in_last_user_message(messages))
+                images = resolve_all_images(scan.blocks)
             except Exception as exc:  # noqa: BLE001
                 self._log_vision_direct(0, 0, had_images, binding, success=False,
                                         error=str(exc), kind="image_error")
@@ -291,18 +361,23 @@ class Router:
         preset_name = preset_name_for(ROUTE_DIRECT, binding.level)
         system_prompt = get_preset(preset_name)
         user_text = _collect_user_text(messages)
-        had_images = bool(find_image_blocks_in_last_user_message(messages))
+        scan = scan_last_user_image_attachments(messages)
+        if scan.unsupported_types or scan.reference_hashes:
+            yield {
+                "error": "检测到图片附件，但当前附件结构缺少可读取的图片来源。",
+                "error_kind": "image_error",
+            }
+            return
+        had_images = bool(scan.blocks)
         images = []
         if had_images:
             try:
-                images = resolve_all_images(find_image_blocks_in_last_user_message(messages))
+                images = resolve_all_images(scan.blocks)
             except Exception as exc:  # noqa: BLE001
                 yield {"error": f"图片处理失败: {type(exc).__name__}", "error_kind": "image_error"}
                 return
 
-        progress_on = self.settings.progress_mode != "off"
-        # Phase 1 problem 3: early stage hint so the direct route is never silent.
-        if progress_on:
+        if self._progress_verbose() or (had_images and self._progress_visual()):
             yield {"progress": "[Agent Eyes] 直返模式：视觉模型直接回答中……"}
 
         provider = self._vision_provider()
@@ -368,7 +443,26 @@ class Router:
         request = strip_tool_fields(request, tool_mode=self.tool_mode, logger=self.logger)
         messages = request.get("messages") or []
         model = str(request.get("model") or self.settings.local_model)
-        last_user_blocks = find_image_blocks_in_last_user_message(messages)
+        scan = scan_last_user_image_attachments(messages)
+        last_user_blocks = scan.blocks
+        if scan.unsupported_types:
+            empty_cls = self.pipeline.classify_last_user_images([])
+            self._log_route_state(
+                messages,
+                scan,
+                empty_cls,
+                route_decision="unsupported_attachment",
+                status_suppressed=True,
+            )
+            return RoutedResponse(
+                content="",
+                model=model,
+                error="检测到图片附件，但当前附件结构缺少可读取的图片来源。",
+                error_kind="image_error",
+                had_images=True,
+                vision_used=False,
+                response_mode=ROUTE_TO_MAIN,
+            )
 
         # --- Classify the current turn's images (fail-closed on resolve error) ---
         # Unlike the old last_user_has_new_image() (which swallowed resolve
@@ -377,7 +471,32 @@ class Router:
         # we can fail closed: return a safety error instead of ever substituting
         # an old image's visual context for an unreadable current one.
         cls = self.pipeline.classify_last_user_images(last_user_blocks)
+        missing_reference_hashes = self._merge_hash_references(scan, cls)
+        if missing_reference_hashes:
+            self._log_route_state(
+                messages,
+                scan,
+                cls,
+                route_decision="current_image_cache_missing",
+                status_suppressed=True,
+            )
+            return RoutedResponse(
+                content="",
+                model=model,
+                error="检测到当前轮图片引用，但对应的缓存视觉上下文缺失。",
+                error_kind="image_error",
+                had_images=True,
+                vision_used=False,
+                response_mode=ROUTE_TO_MAIN,
+            )
         if cls.fetch_error:
+            self._log_route_state(
+                messages,
+                scan,
+                cls,
+                route_decision="image_read_error",
+                status_suppressed=True,
+            )
             return RoutedResponse(
                 content="",
                 model=model,
@@ -391,7 +510,9 @@ class Router:
                 response_mode=ROUTE_TO_MAIN,
             )
 
-        user_refs_prev = _user_references_previous_image(_collect_user_text(messages))
+        user_refs_prev = _user_references_previous_image(
+            _current_turn_user_text(messages)
+        )
         has_new_image = bool(cls.new_hashes)
 
         if has_new_image:
@@ -409,21 +530,31 @@ class Router:
             had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
             vision_used = had_images
-        elif cls.known_hashes and user_refs_prev:
-            # No NEW image this turn, but a previously-processed image is
-            # re-attached AND the user references it: reuse ONLY the context
-            # bound to those exact hashes (cross-image pollution guard). If the
-            # bound context is missing, fail closed — strip the image and do
-            # NOT inject anything, rather than substituting another image's
-            # context.
+        elif cls.known_hashes:
+            # A current-turn attachment remains an image request even when its
+            # hash is already known. Wording must not downgrade it to text.
             reused = _reuse_rewritten_messages_for_hashes(
                 self.pipeline, messages, cls.known_hashes
             )
-            if reused is not None:
-                forward_messages = reused
-            else:
-                forward_messages = self.pipeline.strip_images(messages)
-            had_images = False
+            if reused is None:
+                self._log_route_state(
+                    messages,
+                    scan,
+                    cls,
+                    route_decision="current_image_cache_missing",
+                    status_suppressed=True,
+                )
+                return RoutedResponse(
+                    content="",
+                    model=model,
+                    error="检测到当前轮图片，但对应的缓存视觉上下文缺失。",
+                    error_kind="image_error",
+                    had_images=True,
+                    vision_used=False,
+                    response_mode=ROUTE_TO_MAIN,
+                )
+            forward_messages = reused
+            had_images = True
             vision_used = False
         elif user_refs_prev and self.pipeline.has_processed_any_image():
             # No image in this turn at all, but the user explicitly points back
@@ -447,6 +578,30 @@ class Router:
             )
             had_images = False
             vision_used = False
+
+        route_decision = (
+            "vision_new" if has_new_image
+            else "reuse_current_image" if cls.known_hashes
+            else "reuse_previous_image"
+            if user_refs_prev and self.pipeline.has_processed_any_image()
+            else "pure_text"
+        )
+        self._log_route_state(
+            messages,
+            scan,
+            cls,
+            route_decision=route_decision,
+            reused_hashes=(
+                cls.known_hashes
+                or (
+                    self.pipeline.last_binding.image_hashes
+                    if route_decision == "reuse_previous_image"
+                    and self.pipeline.last_binding is not None
+                    else []
+                )
+            ),
+            status_suppressed=not self._progress_verbose() and not has_new_image,
+        )
 
         provider = self._main_provider()
         try:
@@ -509,20 +664,53 @@ class Router:
         # Tool-field handling depends on tool_mode (see _handle_to_main).
         request = strip_tool_fields(request, tool_mode=self.tool_mode, logger=self.logger)
         messages = request.get("messages") or []
-        last_user_blocks = find_image_blocks_in_last_user_message(messages)
-        progress_on = self.settings.progress_mode != "off"
+        scan = scan_last_user_image_attachments(messages)
+        last_user_blocks = scan.blocks
+        progress_emitted = False
         had_images = False
 
-        # Phase 1 problem 3: emit an EARLY stage hint so the user never stares
-        # at a silent screen for tens of seconds while we classify images /
-        # build the pipeline. This is the first thing yielded, before any model
-        # call, so the client shows activity immediately on the first turn.
-        if progress_on:
+        if scan.unsupported_types:
+            cls = self.pipeline.classify_last_user_images([])
+            self._log_route_state(
+                messages, scan, cls, route_decision="unsupported_attachment",
+                status_suppressed=True,
+            )
+            yield {
+                "error": "检测到图片附件，但当前附件结构缺少可读取的图片来源。",
+                "error_kind": "image_error",
+            }
+            return
+
+        if self._progress_verbose():
+            progress_emitted = True
             yield {"progress": "[Agent Eyes] 已收到请求，正在判断路由……"}
 
         # Classify with fail-closed semantics (see _handle_to_main).
         cls = self.pipeline.classify_last_user_images(last_user_blocks)
+        missing_reference_hashes = self._merge_hash_references(scan, cls)
+        if missing_reference_hashes:
+            self._log_route_state(
+                messages,
+                scan,
+                cls,
+                route_decision="current_image_cache_missing",
+                progress_emitted=progress_emitted,
+                status_suppressed=not progress_emitted,
+            )
+            yield {
+                "error": "检测到当前轮图片引用，但对应的缓存视觉上下文缺失。",
+                "error_kind": "image_error",
+            }
+            return
         if cls.fetch_error:
+            self._log_route_state(
+                messages,
+                scan,
+                cls,
+                route_decision="image_read_error",
+                progress_emitted=progress_emitted,
+                status_suppressed=not progress_emitted,
+            )
             yield {
                 "error": (
                     "检测到图片，但无法安全读取本轮图片，因此不会使用历史图片上下文替代。"
@@ -532,7 +720,9 @@ class Router:
             }
             return
 
-        user_refs_prev = _user_references_previous_image(_collect_user_text(messages))
+        user_refs_prev = _user_references_previous_image(
+            _current_turn_user_text(messages)
+        )
         has_new_image = bool(cls.new_hashes)
 
         if has_new_image:
@@ -542,50 +732,81 @@ class Router:
                 collected.append(msg)
 
             vres = self.pipeline.run(
-                messages, progress=collect, last_user_blocks=last_user_blocks
+                messages,
+                progress=collect if self._progress_visual() else None,
+                last_user_blocks=last_user_blocks,
             )
             for p in collected:
-                if progress_on:
-                    yield {"progress": p}
+                progress_emitted = True
+                yield {"progress": p}
             if vres.error:
                 yield {"error": vres.error, "error_kind": vres.error_kind or "provider_error"}
                 return
             had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
-        elif cls.known_hashes and user_refs_prev:
-            # Re-attached known image + user references it: reuse only the
-            # context bound to these exact hashes (cross-image pollution guard).
+            route_decision = "vision_new"
+        elif cls.known_hashes:
             reused = _reuse_rewritten_messages_for_hashes(
                 self.pipeline, messages, cls.known_hashes
             )
-            if reused is not None:
-                if progress_on:
-                    yield {"progress": "[Agent Eyes] 已复用缓存视觉上下文，正在请求主模型……"}
-                forward_messages = reused
-            else:
-                forward_messages = self.pipeline.strip_images(messages)
+            if reused is None:
+                self._log_route_state(
+                    messages, scan, cls, route_decision="current_image_cache_missing",
+                    status_suppressed=not progress_emitted,
+                )
+                yield {
+                    "error": "检测到当前轮图片，但对应的缓存视觉上下文缺失。",
+                    "error_kind": "image_error",
+                }
+                return
+            if self._progress_visual():
+                progress_emitted = True
+                yield {"progress": "[Agent Eyes] 已复用当前图片的缓存视觉上下文。"}
+            forward_messages = reused
+            had_images = True
+            route_decision = "reuse_current_image"
         elif user_refs_prev and self.pipeline.has_processed_any_image():
             # No image this turn but user references the previous one: reuse
             # the last binding's context. No vision call, no re-resolve.
             reused = _reuse_rewritten_messages_for_hashes(self.pipeline, messages, [])
             if reused is not None:
-                if progress_on:
-                    yield {"progress": "[Agent Eyes] 已复用缓存视觉上下文，正在请求主模型……"}
+                if self._progress_visual():
+                    progress_emitted = True
+                    yield {"progress": "[Agent Eyes] 已复用上一张图片的视觉上下文。"}
                 forward_messages = reused
             else:
                 forward_messages = (
                     self.pipeline.strip_images(messages)
                     if last_user_blocks else messages
                 )
+            route_decision = "reuse_previous_image"
         else:
-            # Plain text (or stale re-attached image with no reference): strip
-            # any re-attached image blocks and forward as plain text.
-            if progress_on:
-                yield {"progress": "[Agent Eyes] 已进入纯文本模式，正在请求主模型……"}
+            if self._progress_verbose():
+                progress_emitted = True
+                yield {"progress": "[Agent Eyes] 本轮未调用视觉模型，正在请求主模型……"}
             forward_messages = (
                 self.pipeline.strip_images(messages)
                 if last_user_blocks else messages
             )
+            route_decision = "pure_text"
+
+        self._log_route_state(
+            messages,
+            scan,
+            cls,
+            route_decision=route_decision,
+            reused_hashes=(
+                cls.known_hashes
+                or (
+                    self.pipeline.last_binding.image_hashes
+                    if route_decision == "reuse_previous_image"
+                    and self.pipeline.last_binding is not None
+                    else []
+                )
+            ),
+            progress_emitted=progress_emitted,
+            status_suppressed=not progress_emitted,
+        )
 
         provider = self._main_provider()
         pt = ct = 0
@@ -669,6 +890,15 @@ def _collect_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _current_turn_user_text(messages: list[dict[str, Any]]) -> str:
+    """Return text only when the request itself ends in a user message."""
+    if not messages or not isinstance(messages[-1], dict):
+        return ""
+    if messages[-1].get("role") != "user":
+        return ""
+    return extract_user_text_from_content(messages[-1].get("content"))
+
+
 # Phrases that signal the user is explicitly pointing back at the previous
 # image. Used ONLY to decide whether to reuse the cached visual context for a
 # no-new-image turn — never to trigger a fresh vision call.
@@ -726,7 +956,8 @@ def _reuse_rewritten_messages_for_hashes(
     context_text = pipeline.reuse_context_for_hashes(image_hashes)
     if context_text is None:
         return None
-    return pipeline.inject_reused_context(messages, context_text)
+    base_messages = pipeline.strip_images(messages) if image_hashes else messages
+    return pipeline.inject_reused_context(base_messages, context_text)
 
 
 # ---------------------------------------------------------------------------

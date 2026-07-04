@@ -22,28 +22,33 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo ===== 1/5 视觉输出解析回归测试 =====
+echo ===== 1/6 视觉输出解析回归测试 =====
 python scripts/offline_vision_parser_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 2/5 双路由测试 =====
+echo ===== 2/6 双路由测试 =====
 python scripts/offline_route_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 3/5 Responses API 兼容测试 =====
+echo ===== 3/6 Responses API 兼容测试 =====
 python scripts/offline_responses_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 4/5 多轮图片路由测试 =====
+echo ===== 4/6 多轮图片路由测试 =====
 python scripts/offline_multiturn_image_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 5/5 视觉上下文绑定 + 伪工具调用熔断测试 =====
+echo ===== 5/6 视觉上下文绑定 + 伪工具调用熔断测试 =====
 python scripts/offline_context_binding_toolcall_test.py
+if errorlevel 1 goto :failed
+
+echo.
+echo ===== 6/6 图片附件兼容测试 =====
+python scripts/offline_image_attachment_test.py
 if errorlevel 1 goto :failed
 
 echo.

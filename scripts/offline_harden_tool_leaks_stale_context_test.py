@@ -400,17 +400,20 @@ def test_11_plain_text_no_old_context_injected():
 # ---------------------------------------------------------------------------
 # Problem 3: first-turn responsiveness (early progress hints)
 # ---------------------------------------------------------------------------
-def test_12_plain_text_early_hint():
-    print("[测试12] 纯文本流式：首个 delta 是早期路由提示")
+def test_12_plain_text_progress_policy():
+    print("[测试12] compact纯文本静默；verbose保留路由进度")
     router, vh, mh = _make_router(main_text="回答。")
     chunks = list(router.handle_stream(
         {"model": "agent-eyes-main-vision", "stream": True, "messages": [_user_text("你好")]}))
     progress = [c for c in chunks if "progress" in c]
-    R.check("有进度提示", len(progress) >= 1, "无进度提示")
-    if progress:
-        first_hint = progress[0]["progress"]
-        R.check("首条含已收到请求", "已收到请求" in first_hint, first_hint)
-    R.check("有内容输出", any("content" in c for c in chunks))
+    R.check("compact纯文本无进度", len(progress) == 0, str(progress))
+    R.check("compact仍有内容输出", any("content" in c for c in chunks))
+
+    router.settings.progress_mode = "verbose"
+    verbose_chunks = list(router.handle_stream(
+        {"model": "agent-eyes-main-vision", "stream": True, "messages": [_user_text("你好")]}))
+    verbose_progress = [c for c in verbose_chunks if "progress" in c]
+    R.check("verbose有路由进度", len(verbose_progress) >= 1, str(verbose_progress))
 
 
 def test_13_image_early_hint():
@@ -420,7 +423,8 @@ def test_13_image_early_hint():
         {"model": "agent-eyes-main-vision", "stream": True,
          "messages": [_user_img("这是什么", _img_url(_PNG_A))]}))
     progress = [c for c in chunks if "progress" in c]
-    R.check("有早期路由提示", any("已收到请求" in c.get("progress", "") for c in progress),
+    R.check("compact无通用路由进度",
+            not any("已收到请求" in c.get("progress", "") for c in progress),
             [c.get("progress") for c in progress])
     R.check("有视觉阶段提示", any("已检测到新图片" in c.get("progress", "") for c in progress),
             [c.get("progress") for c in progress])
@@ -454,6 +458,81 @@ def test_15_vision_direct_stream_blocked():
     R.check("含熔断说明", "检测到模型试图" in joined, joined[:200])
 
 
+def test_16_tool_result_turn_compact_is_quiet():
+    print("[测试16] compact工具结果续跑：无Agent Eyes进度")
+    router, vh, mh = _make_router(main_text="继续。")
+    messages = [
+        _user_text("列出文件"),
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "list_files", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "README.md"},
+    ]
+    chunks = list(router.handle_stream({
+        "model": "agent-eyes-main-vision", "stream": True, "messages": messages,
+    }))
+    progress = [c for c in chunks if "progress" in c]
+    R.check("工具续跑无进度", len(progress) == 0, str(progress))
+    R.check("工具续跑仍有内容", any("content" in c for c in chunks))
+
+
+def test_17_tool_result_does_not_reuse_prior_user_image():
+    print("[测试17] 图片任务的工具结果续跑：历史图片不算当前轮附件")
+    router, vh, mh = _make_router(main_text="继续。")
+    image_message = _user_img("描述这张图", _img_url(_PNG_A))
+    router.handle({"model": "agent-eyes-main-vision", "messages": [image_message]})
+    vision_calls = vh["p"].called
+
+    messages = [
+        image_message,
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "inspect", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call_2", "content": "ok"},
+    ]
+    chunks = list(router.handle_stream({
+        "model": "agent-eyes-main-vision", "stream": True, "messages": messages,
+    }))
+    progress = [c for c in chunks if "progress" in c]
+    R.check("历史图片未触发视觉调用", vh["p"].called == vision_calls)
+    R.check("历史图片未触发缓存复用提示", len(progress) == 0, str(progress))
+    context_messages = [
+        item for item in (mh["p"].last_messages or [])
+        if item.get("role") == "system" and "视觉上下文" in str(item.get("content", ""))
+    ]
+    R.check("工具结果续跑未注入旧视觉上下文", len(context_messages) == 0)
+
+
+def test_18_silent_and_legacy_off_suppress_visual_progress():
+    print("[测试18] silent与旧off别名：正常视觉状态静默")
+    for mode in ("silent", "off"):
+        router, vh, mh = _make_router(main_text="分析。")
+        router.settings.progress_mode = mode
+        chunks = list(router.handle_stream({
+            "model": "agent-eyes-main-vision",
+            "stream": True,
+            "messages": [_user_img("这是什么", _img_url(_PNG_A))],
+        }))
+        R.check(f"{mode}无正常进度", not any("progress" in c for c in chunks))
+        R.check(f"{mode}仍完成视觉调用", vh["p"].called == 1)
+
+    from agent_eyes.config.settings import Settings
+    loaded = Settings.from_dict({"behavior": {"progress_mode": "off"}})
+    R.check("配置off归一化为silent", loaded.progress_mode == "silent", loaded.progress_mode)
+
+
 def main() -> int:
     print("Agent Eyes — 离线 伪工具调用泄漏 + 历史污染清理 测试 (不调用任何真实 API)")
     print()
@@ -469,10 +548,13 @@ def main() -> int:
         test_9_old_pseudo_toolcall_scrubbed,
         test_10_tool_function_messages_dropped_in_disabled,
         test_11_plain_text_no_old_context_injected,
-        test_12_plain_text_early_hint,
+        test_12_plain_text_progress_policy,
         test_13_image_early_hint,
         test_14_vision_direct_nonstream_blocked,
         test_15_vision_direct_stream_blocked,
+        test_16_tool_result_turn_compact_is_quiet,
+        test_17_tool_result_does_not_reuse_prior_user_image,
+        test_18_silent_and_legacy_off_suppress_visual_progress,
     ]:
         fn()
         print()

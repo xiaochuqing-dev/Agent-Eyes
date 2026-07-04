@@ -43,6 +43,7 @@ from ..utils.image import (
     ImageFetchError,
     extract_user_text_from_content,
     find_image_blocks,
+    is_image_attachment_block,
     resolve_all_images,
 )
 
@@ -161,10 +162,7 @@ def _replace_images_with_context(
             new_content = []
             had_image = False
             for block in content:
-                if isinstance(block, dict) and block.get("type") in (
-                    "image_url",
-                    "image",
-                ):
+                if is_image_attachment_block(block):
                     had_image = True
                     continue
                 new_content.append(block)
@@ -183,6 +181,18 @@ def _replace_images_with_context(
                         },
                     )
             msg = {**msg, "content": new_content}
+        if "attachments" in msg:
+            attachments = msg.get("attachments")
+            if isinstance(attachments, list):
+                msg = {
+                    **msg,
+                    "attachments": [
+                        item for item in attachments
+                        if not is_image_attachment_block(item)
+                    ],
+                }
+            elif is_image_attachment_block(attachments):
+                msg = {k: v for k, v in msg.items() if k != "attachments"}
         out.append(msg)
 
     return _inject_context_before_last_user(out, context_text)
@@ -229,9 +239,21 @@ def _strip_images_from_messages(
         if isinstance(content, list):
             new_content = [
                 b for b in content
-                if not (isinstance(b, dict) and b.get("type") in ("image_url", "image"))
+                if not is_image_attachment_block(b)
             ]
             msg = {**msg, "content": new_content}
+        if "attachments" in msg:
+            attachments = msg.get("attachments")
+            if isinstance(attachments, list):
+                msg = {
+                    **msg,
+                    "attachments": [
+                        item for item in attachments
+                        if not is_image_attachment_block(item)
+                    ],
+                }
+            elif is_image_attachment_block(attachments):
+                msg = {k: v for k, v in msg.items() if k != "attachments"}
         out.append(msg)
     return out
 
