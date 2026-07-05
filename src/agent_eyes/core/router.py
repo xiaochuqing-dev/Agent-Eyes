@@ -489,34 +489,18 @@ class Router:
                 vision_used=False,
                 response_mode=ROUTE_TO_MAIN,
             )
-        if cls.fetch_error:
-            self._log_route_state(
-                messages,
-                scan,
-                cls,
-                route_decision="image_read_error",
-                status_suppressed=True,
-            )
-            return RoutedResponse(
-                content="",
-                model=model,
-                error=(
-                    "检测到图片，但无法安全读取本轮图片，因此不会使用历史图片上下文替代。"
-                    f"（{cls.fetch_error}）"
-                ),
-                error_kind="image_error",
-                had_images=True,
-                vision_used=False,
-                response_mode=ROUTE_TO_MAIN,
-            )
-
         user_refs_prev = _user_references_previous_image(
             _current_turn_user_text(messages)
         )
         has_new_image = bool(cls.new_hashes)
 
-        if has_new_image:
-            vres = self.pipeline.run(messages, progress=None, last_user_blocks=last_user_blocks)
+        if last_user_blocks:
+            vres = self.pipeline.run(
+                messages,
+                progress=None,
+                last_user_blocks=last_user_blocks,
+                classification=cls,
+            )
             if vres.error:
                 return RoutedResponse(
                     content="",
@@ -529,7 +513,9 @@ class Router:
                 )
             had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
-            vision_used = had_images
+            vision_used = any(
+                item.whether_called_vision for item in vres.per_image_results
+            )
         elif cls.known_hashes:
             # A current-turn attachment remains an image request even when its
             # hash is already known. Wording must not downgrade it to text.
@@ -702,30 +688,12 @@ class Router:
                 "error_kind": "image_error",
             }
             return
-        if cls.fetch_error:
-            self._log_route_state(
-                messages,
-                scan,
-                cls,
-                route_decision="image_read_error",
-                progress_emitted=progress_emitted,
-                status_suppressed=not progress_emitted,
-            )
-            yield {
-                "error": (
-                    "检测到图片，但无法安全读取本轮图片，因此不会使用历史图片上下文替代。"
-                    f"（{cls.fetch_error}）"
-                ),
-                "error_kind": "image_error",
-            }
-            return
-
         user_refs_prev = _user_references_previous_image(
             _current_turn_user_text(messages)
         )
         has_new_image = bool(cls.new_hashes)
 
-        if has_new_image:
+        if last_user_blocks:
             collected: list[str] = []
 
             def collect(msg: str):
@@ -735,6 +703,7 @@ class Router:
                 messages,
                 progress=collect if self._progress_visual() else None,
                 last_user_blocks=last_user_blocks,
+                classification=cls,
             )
             for p in collected:
                 progress_emitted = True
@@ -744,7 +713,11 @@ class Router:
                 return
             had_images = vres.packet is not None
             forward_messages = vres.rewritten_messages
-            route_decision = "vision_new"
+            route_decision = (
+                "vision_new"
+                if any(item.whether_called_vision for item in vres.per_image_results)
+                else "reuse_current_image"
+            )
         elif cls.known_hashes:
             reused = _reuse_rewritten_messages_for_hashes(
                 self.pipeline, messages, cls.known_hashes
@@ -921,10 +894,15 @@ def _current_turn_user_text(messages: list[dict[str, Any]]) -> str:
 # no-new-image turn — never to trigger a fresh vision call.
 _IMAGE_REFERENCE_HINTS = (
     "这张图", "这张图片", "这一张图", "这个图", "这图",
+    "这些图", "这些图片", "这几张图", "这几张图片", "这两张图", "这两张图片",
     "上一张", "上一张图", "上一张图片", "上一图",
+    "上面几张图", "上面两张图", "上面的图", "上面的图片",
     "刚才那张", "刚才那张图", "刚才的图", "刚才那张图片",
+    "刚才那几张图", "刚才那两张图", "刚才那些图", "刚才那些图片",
     "之前那张", "之前那张图", "之前的图",
+    "之前那几张图", "之前那两张图", "之前那些图",
     "前一张", "前一张图",
+    "第一张", "第1张", "第二张", "第2张", "两张图", "几张图",
     "上图", "此图", "该图",
     "图片里", "图片中", "图里", "图中",
     "图里的", "图中的", "图片里的", "图片中的",

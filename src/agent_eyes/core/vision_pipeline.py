@@ -80,6 +80,21 @@ class VisualContextBinding:
 
 
 @dataclass
+class CurrentTurnImage:
+    """Ordered processing state for one image in the current user turn."""
+
+    image_index: int
+    block: dict[str, Any]
+    source_type: str = "image_url"
+    image_hash: str | None = None
+    image_ref: Any = None
+    cache_status: str = "pending"
+    visual_context: dict[str, Any] | None = None
+    error: str | None = None
+    whether_called_vision: bool = False
+
+
+@dataclass
 class ImageClassification:
     """How the current turn's images classify against processed hashes.
 
@@ -90,10 +105,9 @@ class ImageClassification:
       * ``new_hashes``         — hashes never seen before (drive a vision call)
       * ``known_hashes``       — hashes already processed in an earlier turn
       * ``new_refs``           — resolved ImageRefs for new_hashes only
-      * ``all_last_user_hashes`` — every hash from the last user message, in
-                                    order; used as the cache key after a fresh
-                                    vision call so a re-attachment of the same
-                                    set hits the cache next time
+      * ``all_last_user_hashes`` — every resolved hash from the last user
+                                    message, preserving attachment order
+      * ``current_turn_images``  — per-image state, including indexed failures
       * ``any_new``            — len(new_hashes) > 0
     """
 
@@ -102,10 +116,32 @@ class ImageClassification:
     new_refs: list = field(default_factory=list)
     all_last_user_hashes: list[str] = field(default_factory=list)
     fetch_error: str | None = None
+    current_turn_images: list[CurrentTurnImage] = field(default_factory=list)
+    failed_current_images: list[CurrentTurnImage] = field(default_factory=list)
 
     @property
     def any_new(self) -> bool:
         return len(self.new_hashes) > 0
+
+    @property
+    def current_turn_images_count(self) -> int:
+        return len(self.current_turn_images)
+
+    @property
+    def current_turn_image_hashes(self) -> list[str]:
+        return [
+            item.image_hash
+            for item in self.current_turn_images
+            if item.image_hash is not None
+        ]
+
+    @property
+    def new_image_hashes(self) -> list[str]:
+        return list(self.new_hashes)
+
+    @property
+    def cached_current_image_hashes(self) -> list[str]:
+        return list(self.known_hashes)
 
 
 @dataclass
@@ -124,6 +160,13 @@ class VisionResult:
     partial: bool = False
     warning_kind: str = "none"
     error_kind: str = "success"
+    per_image_results: list[CurrentTurnImage] = field(default_factory=list)
+    failed_current_images: list[CurrentTurnImage] = field(default_factory=list)
+    multi_image_visual_context: dict[str, Any] | None = None
+
+    @property
+    def per_image_visual_contexts(self) -> list[dict[str, Any] | None]:
+        return [item.visual_context for item in self.per_image_results]
 
 
 # The injected context block is a system message so the main model treats it as
@@ -142,6 +185,54 @@ def _format_packet_for_main_model(packet: dict[str, Any]) -> str:
     except (TypeError, ValueError):
         pretty = str(packet)
     return f"{_CONTEXT_HEADER}\n\n```json\n{pretty}\n```"
+
+
+def _valid_packet(packet: Any) -> bool:
+    """Return whether a cached value is a usable single-image packet."""
+    if not isinstance(packet, dict):
+        return False
+    summary = packet.get("visual_summary")
+    if isinstance(summary, str) and summary.strip():
+        return True
+    for key in (
+        "visible_evidence",
+        "readable_text",
+        "spatial_or_structural_context",
+        "task_relevant_observations",
+    ):
+        value = packet.get(key)
+        if isinstance(value, list) and value:
+            return True
+    return False
+
+
+def _multi_image_packet(items: list[CurrentTurnImage]) -> dict[str, Any]:
+    """Build the ordered evidence package injected into the main model."""
+    successful = sum(item.visual_context is not None for item in items)
+    failed = len(items) - successful
+    return {
+        "type": "multi_image_visual_context",
+        "total_images": len(items),
+        "successful_images": successful,
+        "failed_images": failed,
+        "images": [
+            {
+                "image_index": item.image_index,
+                "image_hash": item.image_hash,
+                "source_type": item.source_type,
+                "cache_status": item.cache_status,
+                "whether_called_vision": item.whether_called_vision,
+                "visual_context": item.visual_context,
+                "error": item.error,
+            }
+            for item in items
+        ],
+        "cross_image_notes": [
+            "Keep each image's evidence separate and refer to images by image_index.",
+            "Compare images only when the user's question asks for comparison.",
+            "Do not infer content for failed images from earlier image context.",
+        ],
+    }
 
 
 def _replace_images_with_context(
@@ -301,6 +392,7 @@ class VisionPipeline:
         # context). ``last_binding`` carries the hashes the current
         # ``last_visual_context`` belongs to.
         self.context_by_hash: dict[str, str] = {}
+        self.packet_by_hash: dict[str, dict[str, Any]] = {}
         self.last_binding: VisualContextBinding | None = None
 
     # ------------------------------------------------------------------
@@ -351,41 +443,61 @@ class VisionPipeline:
     def classify_last_user_images(
         self, last_user_blocks: list[dict]
     ) -> ImageClassification:
-        """Classify the current turn's images WITHOUT swallowing failures.
+        """Resolve and classify each current-turn image independently.
 
-        Unlike :meth:`last_user_has_new_image` (which returns ``False`` on a
-        resolve failure and lets the router fall through to a reuse / plain-text
-        path), this method records the failure on the returned
-        :class:`ImageClassification`. The router treats ``fetch_error`` as a
-        hard fail-closed: it returns a safety error instead of ever reusing an
-        old image's context to "cover" for the unreadable current image.
-
-        Returns an :class:`ImageClassification` with:
-          * ``fetch_error`` set when the current image could not be
-            resolved / hashed;
-          * otherwise ``new_hashes`` / ``known_hashes`` populated.
+        Failures remain attached to their image index so a multi-image request
+        can continue with the usable images. If every image fails, ``run``
+        returns a fail-closed error and never substitutes historical context.
         """
         cls = ImageClassification()
         if not last_user_blocks:
             return cls
-        try:
-            refs = resolve_all_images(last_user_blocks)
-        except ImageFetchError as exc:
-            cls.fetch_error = f"图片处理失败: {exc}"
-            return cls
-        except Exception as exc:  # noqa: BLE001 - surface a single clean error
-            cls.fetch_error = f"图片处理失败: {type(exc).__name__}"
-            return cls
-        all_hashes = [r.sha256 for r in refs]
-        cls.all_last_user_hashes = list(_dedupe_preserve_order(all_hashes))
-        for ref in refs:
-            if ref.sha256 in self.processed_image_hashes:
+        for image_index, block in enumerate(last_user_blocks, start=1):
+            item = CurrentTurnImage(
+                image_index=image_index,
+                block=block,
+                source_type=str(block.get("type") or "image_url"),
+            )
+            cls.current_turn_images.append(item)
+            try:
+                refs = resolve_all_images([block])
+                ref = refs[0]
+            except ImageFetchError as exc:
+                item.cache_status = "failed"
+                item.error = f"图片处理失败: {exc}"
+                cls.failed_current_images.append(item)
+                continue
+            except Exception as exc:  # noqa: BLE001 - isolate one image failure
+                item.cache_status = "failed"
+                item.error = f"图片处理失败: {type(exc).__name__}"
+                cls.failed_current_images.append(item)
+                continue
+
+            item.image_ref = ref
+            item.image_hash = ref.sha256
+            cls.all_last_user_hashes.append(ref.sha256)
+            if (
+                ref.sha256 in self.processed_image_hashes
+                and ref.sha256 not in self.context_by_hash
+            ):
+                item.cache_status = "failed"
+                item.error = "缓存视觉上下文缺失"
+                cls.failed_current_images.append(item)
+                continue
+            cached = self.packet_by_hash.get(ref.sha256) or self.cache.get([ref.sha256])
+            if _valid_packet(cached):
+                item.cache_status = "cached"
+                item.visual_context = cached
                 if ref.sha256 not in cls.known_hashes:
                     cls.known_hashes.append(ref.sha256)
             else:
+                item.cache_status = "new"
                 if ref.sha256 not in cls.new_hashes:
                     cls.new_hashes.append(ref.sha256)
                     cls.new_refs.append(ref)
+
+        if cls.failed_current_images and not cls.all_last_user_hashes:
+            cls.fetch_error = cls.failed_current_images[0].error
         return cls
 
     def reuse_context_for_hashes(
@@ -407,13 +519,34 @@ class VisionPipeline:
         no current image to mismatch against.
         """
         if image_hashes:
-            # Prefer a context bound to every requested hash (multi-image set).
-            for h in image_hashes:
-                ctx = self.context_by_hash.get(h)
-                if ctx is not None:
-                    return ctx
-            # None of the requested hashes have a bound context -> refuse.
-            return None
+            ordered_hashes = list(_dedupe_preserve_order(image_hashes))
+            if (
+                self.last_binding is not None
+                and self.last_binding.image_hashes == ordered_hashes
+            ):
+                return self.last_binding.context_text
+            packets = [
+                self.packet_by_hash.get(h) or self.cache.get([h])
+                for h in ordered_hashes
+            ]
+            if not all(_valid_packet(packet) for packet in packets):
+                return None
+            if len(ordered_hashes) == 1:
+                return _format_packet_for_main_model(packets[0])
+            items = [
+                CurrentTurnImage(
+                    image_index=index,
+                    block={},
+                    source_type="image_hash",
+                    image_hash=image_hash,
+                    cache_status="cached",
+                    visual_context=packet,
+                )
+                for index, (image_hash, packet) in enumerate(
+                    zip(ordered_hashes, packets), start=1
+                )
+            ]
+            return _format_packet_for_main_model(_multi_image_packet(items))
         # No image in the current turn but the user references the previous one.
         if self.last_binding is not None:
             return self.last_binding.context_text
@@ -431,6 +564,7 @@ class VisionPipeline:
         messages: list[dict[str, Any]],
         progress: ProgressFn | None = None,
         last_user_blocks: list[dict] | None = None,
+        classification: ImageClassification | None = None,
     ) -> VisionResult:
         """Run the vision pipeline for the CURRENT turn.
 
@@ -446,103 +580,165 @@ class VisionPipeline:
             return VisionResult(had_images=False, rewritten_messages=messages)
 
         binding = self.binding()
-        result = VisionResult(had_images=True, image_count=len(blocks))
+        cls = classification or self.classify_last_user_images(blocks)
+        items = cls.current_turn_images
+        result = VisionResult(
+            had_images=True,
+            image_count=len(items),
+            per_image_results=items,
+            failed_current_images=cls.failed_current_images,
+        )
 
-        # --- Budget gate (spec 14) ---
-        allowed, reason = self.cost.can_run_vision_level(binding.level)
-        if not allowed:
-            result.error = reason
-            return result
+        cached_count = sum(item.cache_status == "cached" for item in items)
+        new_count = sum(item.cache_status == "new" for item in items)
+        if progress:
+            if len(items) == 1 and new_count == 1:
+                progress("[Agent Eyes] 已检测到新图片，正在生成视觉上下文……")
+            elif len(items) == 1 and cached_count == 1:
+                progress("[Agent Eyes] 已复用当前图片的缓存视觉上下文。")
+            elif new_count and cached_count:
+                progress(
+                    f"[Agent Eyes] 检测到 {len(items)} 张图片，{cached_count} 张复用缓存，"
+                    f"{new_count} 张正在识别……"
+                )
+            elif new_count:
+                progress(
+                    f"[Agent Eyes] 检测到 {len(items)} 张图片，正在生成视觉上下文……"
+                )
+            elif cached_count:
+                progress(
+                    f"[Agent Eyes] 已复用 {cached_count} 张图片的缓存视觉上下文。"
+                )
 
-        # --- Resolve images (may raise -> caught here) ---
-        try:
-            refs = resolve_all_images(blocks)
-        except ImageFetchError as exc:
-            result.error = f"图片处理失败: {exc}"
-            return result
-        except Exception as exc:  # noqa: BLE001 - surface a single clean error
-            result.error = f"图片处理失败: {type(exc).__name__}"
-            return result
+        user_text = _collect_user_text(messages)
+        prompt = get_preset(binding.prompt_preset)
+        provider = None
+        last_call_result: ProviderCallResult | None = None
+        last_warning_kind = "none"
+        last_error_kind = EK_SUCCESS
+        any_parser_partial = False
+        any_overreach_cleaned = False
 
-        image_hashes = [r.sha256 for r in refs]
+        for item in items:
+            if item.error or item.image_hash is None or item.image_ref is None:
+                continue
 
-        # --- Hash dedupe: split into new vs known ---
-        new_refs = [r for r, h in zip(refs, image_hashes) if h not in self.processed_image_hashes]
-        new_hashes = [h for h in image_hashes if h not in self.processed_image_hashes]
-        if not new_hashes:
-            # Every image in this turn was already processed (ZCode re-attached
-            # a stale image). Do NOT call the vision model, do NOT inject
-            # context. The router decides whether to reuse the last context
-            # (when the user references the image) or treat it as plain text.
-            # We refresh last_image_hashes so a reference follow-up can reuse.
-            self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
-            result.used_cache = True
+            cached = item.visual_context or self.packet_by_hash.get(item.image_hash)
+            if not _valid_packet(cached):
+                cached = self.cache.get([item.image_hash])
+            if _valid_packet(cached):
+                item.cache_status = "cached"
+                item.visual_context = cached
+                result.used_cache = True
+                self.packet_by_hash[item.image_hash] = cached
+                self.processed_image_hashes.add(item.image_hash)
+                self.context_by_hash[item.image_hash] = _format_packet_for_main_model(cached)
+                continue
+
+            allowed, reason = self.cost.can_run_vision_level(binding.level)
+            if not allowed:
+                item.cache_status = "failed"
+                item.error = reason
+                result.failed_current_images.append(item)
+                continue
+
+            if provider is None:
+                provider = make_vision_provider(self.settings.vision)
+            item.whether_called_vision = True
+            call_result, parse_res = self._call_with_retry(
+                provider, prompt, user_text, [item.image_ref], binding
+            )
+            last_call_result = call_result
+            result.vision_call = call_result
+            self._log_vision(call_result, binding, [item.image_ref], parse_res)
+
+            if call_result is not None and parse_res.usable and parse_res.packet is not None:
+                packet = parse_res.packet
+                item.cache_status = "new"
+                item.visual_context = packet
+                self.cache.put([item.image_hash], packet)
+                self.packet_by_hash[item.image_hash] = packet
+                self.processed_image_hashes.add(item.image_hash)
+                self.context_by_hash[item.image_hash] = _format_packet_for_main_model(packet)
+                any_parser_partial = any_parser_partial or parse_res.partial
+                any_overreach_cleaned = any_overreach_cleaned or parse_res.overreach_cleaned
+                if parse_res.warning_kind != "none":
+                    last_warning_kind = parse_res.warning_kind
+                if parse_res.error_kind != EK_SUCCESS:
+                    last_error_kind = parse_res.error_kind
+                continue
+
+            item.cache_status = "failed"
+            item.error = parse_res.message or "视觉模型未返回可用上下文。"
+            result.failed_current_images.append(item)
+            last_error_kind = parse_res.error_kind or EK_PROVIDER_ERROR
+
+        successful_items = [item for item in items if item.visual_context is not None]
+        if not successful_items:
+            indexed_errors = "；".join(
+                f"第 {item.image_index} 张图片：{item.error or '处理失败'}"
+                for item in items
+            )
+            if all(item.image_hash is None for item in items):
+                result.error = (
+                    "检测到图片，但无法安全读取本轮图片，因此不会使用历史图片上下文替代。"
+                    f"（{indexed_errors}）"
+                )
+                result.error_kind = "image_error"
+            elif any(item.error == "缓存视觉上下文缺失" for item in items):
+                result.error = "检测到当前轮图片，但对应的缓存视觉上下文缺失。"
+                result.error_kind = "image_error"
+            else:
+                result.error = f"本轮图片均无法识别。{indexed_errors}"
+                result.error_kind = (
+                    last_error_kind if last_error_kind != EK_SUCCESS else "image_error"
+                )
             result.rewritten_messages = _strip_images_from_messages(messages)
             return result
 
-        # --- Genuinely new image(s): announce + (maybe) call vision ---
-        if progress:
-            progress("[Agent Eyes] 已检测到新图片，正在生成视觉上下文……")
-
-        # --- Cache hit for this exact NEW set? ---
-        cached = self.cache.get(new_hashes)
-        if cached is not None:
-            result.used_cache = True
-            result.packet = cached
-            self.processed_image_hashes.update(new_hashes)
-            self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
-            self.last_visual_context = _format_packet_for_main_model(cached)
-            self._register_binding(new_hashes, self.last_visual_context, fresh=False)
-            result.rewritten_messages = _replace_images_with_context(
-                messages, self.last_visual_context
-            )
-            if progress:
-                progress("[Agent Eyes] 视觉上下文已生成（命中缓存），正在交给主模型分析……")
-            return result
-
-        # --- Call vision model (with one allowed retry on hard failure) ---
-        user_text = _collect_user_text(messages)
-        prompt = get_preset(binding.prompt_preset)
-        provider = make_vision_provider(self.settings.vision)
-
-        call_result, parse_res = self._call_with_retry(
-            provider, prompt, user_text, new_refs, binding
+        result.partial = len(successful_items) != len(items) or any_parser_partial
+        result.warning_kind = (
+            "partial_image_failure"
+            if result.partial and last_warning_kind == "none"
+            else last_warning_kind
         )
-        result.vision_call = call_result
+        if not result.partial:
+            result.error_kind = EK_SUCCESS
+        elif last_error_kind != EK_SUCCESS:
+            result.error_kind = last_error_kind
+        else:
+            result.error_kind = "partial_image_failure"
+        result.overreach_blocked = any_overreach_cleaned
+        result.vision_call = last_call_result
+        ordered_hashes = [
+            item.image_hash for item in successful_items if item.image_hash is not None
+        ]
+        self.last_image_hashes = list(_dedupe_preserve_order(ordered_hashes))
 
-        if call_result is None:
-            # Technical failure to even reach the provider.
-            result.error = parse_res.message if parse_res else "视觉模型调用失败。"
-            result.error_kind = parse_res.error_kind if parse_res else EK_PROVIDER_ERROR
-            self._log_vision(None, binding, new_refs, parse_res)
-            return result
+        if len(items) == 1 and not result.partial:
+            final_packet = successful_items[0].visual_context
+            context_text = _format_packet_for_main_model(final_packet)
+        else:
+            final_packet = _multi_image_packet(items)
+            result.multi_image_visual_context = final_packet
+            context_text = _format_packet_for_main_model(final_packet)
 
-        # Usable packet (full success OR partial recovery OR overreach-cleaned).
-        if parse_res.usable and parse_res.packet is not None:
-            packet = parse_res.packet
-            result.packet = packet
-            result.partial = parse_res.partial
-            result.warning_kind = parse_res.warning_kind
-            result.error_kind = EK_SUCCESS if not parse_res.partial else parse_res.error_kind
-            result.overreach_blocked = parse_res.overreach_cleaned
-            self.cache.put(new_hashes, packet)
-            self.processed_image_hashes.update(new_hashes)
-            self.last_image_hashes = list(_dedupe_preserve_order(image_hashes))
-            self.last_visual_context = _format_packet_for_main_model(packet)
-            self._register_binding(new_hashes, self.last_visual_context, fresh=True)
-            result.rewritten_messages = _replace_images_with_context(
-                messages, self.last_visual_context
-            )
-            self._log_vision(call_result, binding, new_refs, parse_res)
-            if progress:
-                tag = "（部分容错）" if parse_res.partial else ("（已清洗越权）" if parse_res.overreach_cleaned else "")
-                progress(f"[Agent Eyes] 视觉上下文已生成{tag}，正在交给主模型分析……")
-            return result
-
-        # Not usable at all — surface the stable error_kind + message.
-        result.error = parse_res.message
-        result.error_kind = parse_res.error_kind
-        self._log_vision(call_result, binding, new_refs, parse_res)
+        result.packet = final_packet
+        self.last_visual_context = context_text
+        self.last_binding = VisualContextBinding(
+            image_hashes=list(self.last_image_hashes),
+            context_text=context_text,
+            fresh=any(item.whether_called_vision for item in items),
+        )
+        result.rewritten_messages = _replace_images_with_context(messages, context_text)
+        if progress:
+            if result.failed_current_images:
+                progress(
+                    f"[Agent Eyes] {len(items)} 张图片中 "
+                    f"{len(result.failed_current_images)} 张识别失败，已基于可用图片继续分析。"
+                )
+            else:
+                progress("[Agent Eyes] 视觉上下文已生成，正在交给主模型分析……")
         return result
 
     # ------------------------------------------------------------------
