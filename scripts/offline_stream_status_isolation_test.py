@@ -63,7 +63,8 @@ def test_sse_stream_interrupt_has_one_clean_finish() -> None:
     chunks = list(sse_stream(InterruptingRouter(), {"stream": True}, "test-model"))
     joined = "".join(chunks)
     _assert("ResponseNotRead" not in joined, joined)
-    _assert(joined.count("provider_stream_error") == 1, joined)
+    _assert(joined.count("上游模型响应中断，请稍后重试。") == 1, joined)
+    _assert("provider_stream_error" not in joined, joined)
     _assert(chunks[-1] == "data: [DONE]\n\n", "stream did not end with [DONE]")
 
     finish_count = 0

@@ -31,8 +31,9 @@ def sse_stream(
 
     last_usage: dict[str, int] | None = None
     saw_finish = False
+    router_stream = router.handle_stream(request)
     try:
-        for delta in router.handle_stream(request):
+        for delta in router_stream:
             if "progress" in delta:
                 # Emit progress as a normal content delta so it renders in clients.
                 yield _sse(stream_chunk(model_name, content=delta["progress"] + "\n"))
@@ -88,16 +89,17 @@ def sse_stream(
         yield _sse(
             stream_chunk(
                 model_name,
-                content=(
-                    "\n[Agent Eyes] 主模型流式输出中断，请重试。"
-                    "错误类型：provider_stream_error\n"
-                ),
+                content="\n[Agent Eyes] 上游模型响应中断，请稍后重试。\n",
             )
         )
         if not saw_finish:
             yield _sse(stream_chunk(model_name, finish_reason="stop"))
         yield "data: [DONE]\n\n"
         return
+    finally:
+        close = getattr(router_stream, "close", None)
+        if callable(close):
+            close()
     # If the provider never sent a finish_reason, emit one now (with usage) so
     # clients see a clean stop. Avoid a duplicate when we already saw one.
     if not saw_finish:

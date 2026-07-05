@@ -68,9 +68,11 @@ _AGENT_EYES_HINT_INLINE_RE = re.compile(
 # The visual-context block header the pipeline injects. Any system message
 # whose content starts with this header is an OLD injected context (the fresh
 # one is injected AFTER cleaning, so it is not present yet at clean time).
-_VISUAL_CONTEXT_HEADER = (
+VISUAL_CONTEXT_HEADER = (
     "以下是 Agent Eyes 视觉模型为本轮图片生成的视觉上下文"
 )
+# Backwards-compatible private name used by existing offline regressions.
+_VISUAL_CONTEXT_HEADER = VISUAL_CONTEXT_HEADER
 
 # Short neutral replacement for scrubbed pseudo tool-call text in old assistant
 # turns. Keeps the conversational turn intact without re-inducing tool calls.
@@ -212,6 +214,20 @@ def clean_history_for_main_model(
         out.append(cleaned_msg)
 
     return out
+
+
+def current_visual_evidence(messages: list[dict[str, Any]]) -> str | None:
+    """Return the prepared request's structural visual-context block, if any."""
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "system":
+            continue
+        content = message.get("content")
+        if (
+            isinstance(content, str)
+            and content.strip().startswith(VISUAL_CONTEXT_HEADER)
+        ):
+            return content
+    return None
 
 
 def _clean_text_content(text: str, scrub_fake_text: bool) -> str:

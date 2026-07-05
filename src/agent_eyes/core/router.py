@@ -24,7 +24,8 @@ from ..config.settings import (
 )
 from ..core.cost import CallCost, CostTracker
 from ..core.privacy import PrivacyGate
-from ..core.history_clean import clean_history_for_main_model
+from ..core.history_clean import clean_history_for_main_model, current_visual_evidence
+from ..core.request_state import RequestState
 from ..core.tool_guard import (
     _NO_TOOLS_CONSTRAINT,
     DEFAULT_TOOL_MODE,
@@ -135,6 +136,28 @@ class Router:
             f"is_tool_result_turn={str(is_tool_result_turn).lower()} "
             f"is_internal_agent_continue_turn={str(is_internal_continue).lower()} "
             f"status_suppressed={str(status_suppressed).lower()}"
+        )
+
+    def _log_request_lifecycle(self, state: RequestState) -> None:
+        """Log request-safe lifecycle metadata without prompts or evidence."""
+        self.logger.debug(
+            "request_lifecycle "
+            f"request_id={state.request_id} "
+            f"route={state.route} "
+            f"current_turn_has_image={str(state.current_turn_has_image).lower()} "
+            f"current_turn_images_count={state.current_turn_images_count} "
+            f"explicit_reference_previous_image="
+            f"{str(state.explicit_reference_previous_image).lower()} "
+            f"visual_evidence_injected={str(state.visual_evidence_injected).lower()} "
+            f"main_payload_has_visual_evidence="
+            f"{str(state.main_payload_has_visual_evidence).lower()} "
+            f"stream_started={str(state.stream_started).lower()} "
+            f"first_token_received={str(state.first_token_received).lower()} "
+            f"stream_completed={str(state.stream_completed).lower()} "
+            f"stream_error_type={state.stream_error or '-'} "
+            f"fallback_attempted={str(state.fallback_attempted).lower()} "
+            f"fallback_success={str(state.fallback_success).lower()} "
+            f"cleanup_done={str(state.cleanup_done).lower()}"
         )
 
     def _merge_hash_references(self, scan, cls) -> list[str]:
@@ -432,11 +455,20 @@ class Router:
     def handle(self, request: dict[str, Any]) -> RoutedResponse:
         # Explicit routing FIRST, before any model call (spec section 2).
         route = self.resolve_route(request)
-        if route == ROUTE_DIRECT:
-            return self.run_direct(request)
-        return self._handle_to_main(request)
+        state = RequestState.create(route=route)
+        try:
+            if route == ROUTE_DIRECT:
+                return self.run_direct(request)
+            return self._handle_to_main(request, state)
+        finally:
+            state.cleanup()
+            self._log_request_lifecycle(state)
 
-    def _handle_to_main(self, request: dict[str, Any]) -> RoutedResponse:
+    def _handle_to_main(
+        self,
+        request: dict[str, Any],
+        state: RequestState,
+    ) -> RoutedResponse:
         # Tool-field handling depends on tool_mode: in ``disabled`` mode we strip
         # tool-bearing fields so they never reach the main model; in the other
         # modes they are preserved so agent clients keep their tool capability.
@@ -445,6 +477,10 @@ class Router:
         model = str(request.get("model") or self.settings.local_model)
         scan = scan_last_user_image_attachments(messages)
         last_user_blocks = scan.blocks
+        state.current_turn_images_count = (
+            len(scan.blocks) + len(scan.reference_hashes) + len(scan.unsupported_types)
+        )
+        state.current_turn_has_image = state.current_turn_images_count > 0
         if scan.unsupported_types:
             empty_cls = self.pipeline.classify_last_user_images([])
             self._log_route_state(
@@ -472,6 +508,7 @@ class Router:
         # an old image's visual context for an unreadable current one.
         cls = self.pipeline.classify_last_user_images(last_user_blocks)
         missing_reference_hashes = self._merge_hash_references(scan, cls)
+        state.current_turn_image_hashes = list(cls.all_last_user_hashes)
         if missing_reference_hashes:
             self._log_route_state(
                 messages,
@@ -492,9 +529,11 @@ class Router:
         user_refs_prev = _user_references_previous_image(
             _current_turn_user_text(messages)
         )
+        state.explicit_reference_previous_image = user_refs_prev
         has_new_image = bool(cls.new_hashes)
 
         if last_user_blocks:
+            state.should_call_vision = has_new_image
             vres = self.pipeline.run(
                 messages,
                 progress=None,
@@ -517,6 +556,7 @@ class Router:
                 item.whether_called_vision for item in vres.per_image_results
             )
         elif cls.known_hashes:
+            state.should_reuse_last_visual_context = True
             # A current-turn attachment remains an image request even when its
             # hash is already known. Wording must not downgrade it to text.
             reused = _reuse_rewritten_messages_for_hashes(
@@ -543,6 +583,7 @@ class Router:
             had_images = True
             vision_used = False
         elif user_refs_prev and self.pipeline.has_processed_any_image():
+            state.should_reuse_last_visual_context = True
             # No image in this turn at all, but the user explicitly points back
             # at the previous image: reuse the last binding's context. No vision
             # call, no re-resolve.
@@ -564,6 +605,7 @@ class Router:
             )
             had_images = False
             vision_used = False
+            state.should_use_pure_text = True
 
         route_decision = (
             "vision_new" if has_new_image
@@ -572,6 +614,7 @@ class Router:
             if user_refs_prev and self.pipeline.has_processed_any_image()
             else "pure_text"
         )
+        state.route = route_decision
         self._log_route_state(
             messages,
             scan,
@@ -590,8 +633,23 @@ class Router:
         )
 
         provider = self._main_provider()
+        state.should_call_main = True
         try:
             final_messages = self._prepare_main_messages(forward_messages, messages)
+            evidence = current_visual_evidence(final_messages)
+            state.current_turn_visual_evidence = evidence
+            state.visual_evidence_injected = evidence is not None
+            state.main_payload_has_visual_evidence = evidence is not None
+            if state.current_turn_has_image and evidence is None:
+                return RoutedResponse(
+                    content="",
+                    model=model,
+                    error="检测到当前轮图片，但主模型请求缺少视觉证据。",
+                    error_kind="image_error",
+                    had_images=True,
+                    vision_used=vision_used,
+                    response_mode=ROUTE_TO_MAIN,
+                )
             res = provider.forward(final_messages, **self._main_kwargs(request))
         except ProviderError as exc:
             self._log_main(0, 0, had_images, success=False, error=str(exc), kind=exc.kind)
@@ -639,13 +697,20 @@ class Router:
     ) -> Iterator[dict[str, Any]]:
         # Explicit routing FIRST, before any model call (spec section 2).
         route = self.resolve_route(request)
-        if route == ROUTE_DIRECT:
-            yield from self.run_direct_stream(request)
-            return
-        yield from self._handle_to_main_stream(request)
+        state = RequestState.create(route=route)
+        try:
+            if route == ROUTE_DIRECT:
+                yield from self.run_direct_stream(request)
+                return
+            yield from self._handle_to_main_stream(request, state)
+        finally:
+            state.cleanup()
+            self._log_request_lifecycle(state)
 
     def _handle_to_main_stream(
-        self, request: dict[str, Any]
+        self,
+        request: dict[str, Any],
+        state: RequestState,
     ) -> Iterator[dict[str, Any]]:
         # Tool-field handling depends on tool_mode (see _handle_to_main).
         request = strip_tool_fields(request, tool_mode=self.tool_mode, logger=self.logger)
@@ -654,6 +719,10 @@ class Router:
         last_user_blocks = scan.blocks
         progress_emitted = False
         had_images = False
+        state.current_turn_images_count = (
+            len(scan.blocks) + len(scan.reference_hashes) + len(scan.unsupported_types)
+        )
+        state.current_turn_has_image = state.current_turn_images_count > 0
 
         if scan.unsupported_types:
             cls = self.pipeline.classify_last_user_images([])
@@ -669,11 +738,13 @@ class Router:
 
         if self._progress_verbose():
             progress_emitted = True
+            state.progress_emitted = True
             yield {"progress": "[Agent Eyes] 已收到请求，正在判断路由……"}
 
         # Classify with fail-closed semantics (see _handle_to_main).
         cls = self.pipeline.classify_last_user_images(last_user_blocks)
         missing_reference_hashes = self._merge_hash_references(scan, cls)
+        state.current_turn_image_hashes = list(cls.all_last_user_hashes)
         if missing_reference_hashes:
             self._log_route_state(
                 messages,
@@ -691,9 +762,11 @@ class Router:
         user_refs_prev = _user_references_previous_image(
             _current_turn_user_text(messages)
         )
+        state.explicit_reference_previous_image = user_refs_prev
         has_new_image = bool(cls.new_hashes)
 
         if last_user_blocks:
+            state.should_call_vision = has_new_image
             collected: list[str] = []
 
             def collect(msg: str):
@@ -707,6 +780,7 @@ class Router:
             )
             for p in collected:
                 progress_emitted = True
+                state.progress_emitted = True
                 yield {"progress": p}
             if vres.error:
                 yield {"error": vres.error, "error_kind": vres.error_kind or "provider_error"}
@@ -719,6 +793,7 @@ class Router:
                 else "reuse_current_image"
             )
         elif cls.known_hashes:
+            state.should_reuse_last_visual_context = True
             reused = _reuse_rewritten_messages_for_hashes(
                 self.pipeline, messages, cls.known_hashes
             )
@@ -734,17 +809,20 @@ class Router:
                 return
             if self._progress_visual():
                 progress_emitted = True
+                state.progress_emitted = True
                 yield {"progress": "[Agent Eyes] 已复用当前图片的缓存视觉上下文。"}
             forward_messages = reused
             had_images = True
             route_decision = "reuse_current_image"
         elif user_refs_prev and self.pipeline.has_processed_any_image():
+            state.should_reuse_last_visual_context = True
             # No image this turn but user references the previous one: reuse
             # the last binding's context. No vision call, no re-resolve.
             reused = _reuse_rewritten_messages_for_hashes(self.pipeline, messages, [])
             if reused is not None:
                 if self._progress_visual():
                     progress_emitted = True
+                    state.progress_emitted = True
                     yield {"progress": "[Agent Eyes] 已复用上一张图片的视觉上下文。"}
                 forward_messages = reused
             else:
@@ -754,14 +832,18 @@ class Router:
                 )
             route_decision = "reuse_previous_image"
         else:
+            state.should_use_pure_text = True
             if self._progress_verbose():
                 progress_emitted = True
+                state.progress_emitted = True
                 yield {"progress": "[Agent Eyes] 本轮未调用视觉模型，正在请求主模型……"}
             forward_messages = (
                 self.pipeline.strip_images(messages)
                 if last_user_blocks else messages
             )
             route_decision = "pure_text"
+
+        state.route = route_decision
 
         self._log_route_state(
             messages,
@@ -781,53 +863,172 @@ class Router:
             status_suppressed=not progress_emitted,
         )
 
+        # Prepare the main request once. Streaming and its optional non-stream
+        # fallback must use the same messages and keyword arguments.
+        final_messages = self._prepare_main_messages(forward_messages, messages)
+        main_kwargs = self._main_kwargs(request)
+        evidence = current_visual_evidence(final_messages)
+        state.current_turn_visual_evidence = evidence
+        state.visual_evidence_injected = evidence is not None
+        state.main_payload_has_visual_evidence = evidence is not None
+        if state.current_turn_has_image and evidence is None:
+            yield {
+                "error": "检测到当前轮图片，但主模型请求缺少视觉证据。",
+                "error_kind": "image_error",
+            }
+            return
+
+        state.should_call_main = True
         provider = self._main_provider()
         pt = ct = 0
 
         def _raw_deltas() -> Iterator[dict[str, Any]]:
             nonlocal pt, ct
+            provider_stream = None
+
+            def _fallback_deltas(res: ProviderCallResult) -> Iterator[dict[str, Any]]:
+                if res.reasoning and self.settings.main.enable_reasoning:
+                    state.first_token_received = True
+                    yield {"reasoning": res.reasoning}
+                if res.content:
+                    state.first_token_received = True
+                    yield {"content": res.content}
+                structured: dict[str, Any] = {}
+                if res.tool_calls:
+                    structured["tool_calls"] = res.tool_calls
+                if res.function_call:
+                    structured["function_call"] = res.function_call
+                if structured:
+                    state.first_token_received = True
+                    yield structured
+                lifecycle: dict[str, Any] = {
+                    "finish_reason": res.finish_reason or "stop",
+                }
+                if res.usage:
+                    lifecycle["usage"] = res.usage
+                yield lifecycle
+
             try:
-                for delta in provider.forward_stream(
-                    final_messages, **self._main_kwargs(request)
-                ):
+                state.stream_started = True
+                provider_stream = provider.forward_stream(final_messages, **main_kwargs)
+                for delta in provider_stream:
+                    state.pending_delta = delta
                     if "usage" in delta:
                         u = delta["usage"]
                         pt = int(u.get("prompt_tokens", 0))
                         ct = int(u.get("completion_tokens", 0))
+                    if any(
+                        key in delta
+                        for key in (
+                            "content",
+                            "reasoning",
+                            "tool_calls",
+                            "function_call",
+                            "finish_reason",
+                            "usage",
+                        )
+                    ):
+                        state.first_token_received = True
                     # Only forward reasoning if the user enabled passthrough.
                     if "reasoning" in delta and not self.settings.main.enable_reasoning:
                         delta = {k: v for k, v in delta.items() if k != "reasoning"}
                     yield delta
+                    state.pending_delta = None
+                state.stream_completed = True
             except ProviderError as exc:
                 cause = exc.__cause__ or exc
+                state.stream_error = exc.kind
                 self.logger.debug(
                     "main_stream_provider_error "
-                    f"kind={exc.kind} type={type(cause).__name__} detail={cause}"
+                    f"kind={exc.kind} type={type(cause).__name__}"
                 )
                 self._log_main(pt, ct, had_images, success=False, error=str(exc), kind=exc.kind)
-                yield {"error": str(exc), "error_kind": exc.kind}
+                if exc.kind == "provider_stream_error" and not state.first_token_received:
+                    state.fallback_attempted = True
+                    try:
+                        fallback = provider.forward(final_messages, **main_kwargs)
+                    except ProviderError as fallback_exc:
+                        state.stream_error = fallback_exc.kind
+                        self.logger.debug(
+                            "main_stream_fallback_error "
+                            f"kind={fallback_exc.kind} type={type(fallback_exc).__name__}"
+                        )
+                        self._log_main(
+                            0,
+                            0,
+                            had_images,
+                            success=False,
+                            error=str(fallback_exc),
+                            kind=fallback_exc.kind,
+                        )
+                    except Exception as fallback_exc:  # noqa: BLE001
+                        state.stream_error = "provider_stream_error"
+                        self.logger.debug(
+                            "main_stream_fallback_error "
+                            f"kind=provider_stream_error type={type(fallback_exc).__name__}"
+                        )
+                    else:
+                        state.fallback_success = True
+                        state.stream_completed = True
+                        self._log_main(
+                            fallback.prompt_tokens,
+                            fallback.completion_tokens,
+                            had_images,
+                            success=True,
+                        )
+                        yield from _fallback_deltas(fallback)
+                        return
+                if exc.kind != "provider_stream_error":
+                    yield {"error": str(exc), "error_kind": exc.kind}
+                    return
+                yield {
+                    "error": "上游模型响应中断，请稍后重试。",
+                    "error_kind": "provider_stream_error",
+                }
                 return
             except Exception as exc:  # noqa: BLE001
+                state.stream_error = "provider_stream_error"
                 self.logger.debug(
                     "main_stream_unexpected_error "
-                    f"type={type(exc).__name__} detail={exc}"
+                    f"type={type(exc).__name__}"
                 )
-                message = "主模型流式输出中断，请重试。错误类型：provider_stream_error"
                 self._log_main(
                     pt,
                     ct,
                     had_images,
                     success=False,
-                    error=message,
+                    error="上游模型响应中断，请稍后重试。",
                     kind="provider_stream_error",
                 )
-                yield {"error": message, "error_kind": "provider_stream_error"}
+                if not state.first_token_received:
+                    state.fallback_attempted = True
+                    try:
+                        fallback = provider.forward(final_messages, **main_kwargs)
+                    except Exception as fallback_exc:  # noqa: BLE001
+                        self.logger.debug(
+                            "main_stream_fallback_error "
+                            f"kind=provider_stream_error type={type(fallback_exc).__name__}"
+                        )
+                    else:
+                        state.fallback_success = True
+                        state.stream_completed = True
+                        self._log_main(
+                            fallback.prompt_tokens,
+                            fallback.completion_tokens,
+                            had_images,
+                            success=True,
+                        )
+                        yield from _fallback_deltas(fallback)
+                        return
+                yield {
+                    "error": "上游模型响应中断，请稍后重试。",
+                    "error_kind": "provider_stream_error",
+                }
                 return
+            finally:
+                if provider_stream is not None and hasattr(provider_stream, "close"):
+                    provider_stream.close()
             self._log_main(pt, ct, had_images, success=True)
-
-        # Clean the history (tool-mode-aware) + inject the no-tools constraint
-        # (disabled mode only) before the main model sees it.
-        final_messages = self._prepare_main_messages(forward_messages, messages)
 
         # Run the main-model delta stream through the fake-tool-text guard.
         # Clean content passes through (possibly after a short leading buffer);
