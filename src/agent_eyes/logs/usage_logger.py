@@ -65,6 +65,17 @@ class UsageLogger:
             }
         )
 
+    def diagnostic(self, event: str, **fields: Any) -> None:
+        """Persist privacy-safe structured routing metadata in every log mode."""
+        self._append(
+            {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "role": "diagnostic",
+                "event": str(event),
+                **fields,
+            }
+        )
+
     def read_recent(self, limit: int = 80) -> list[dict[str, Any]]:
         """Return up to ``limit`` valid entries in chronological order."""
         if limit <= 0:

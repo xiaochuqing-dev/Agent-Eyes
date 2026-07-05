@@ -22,48 +22,53 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo ===== 1/9 视觉输出解析回归测试 =====
+echo ===== 1/10 视觉输出解析回归测试 =====
 python scripts/offline_vision_parser_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 2/9 双路由测试 =====
+echo ===== 2/10 双路由测试 =====
 python scripts/offline_route_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 3/9 Responses API 兼容测试 =====
+echo ===== 3/10 Responses API 兼容测试 =====
 python scripts/offline_responses_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 4/9 多轮图片路由测试 =====
+echo ===== 4/10 多轮图片路由测试 =====
 python scripts/offline_multiturn_image_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 5/9 视觉上下文绑定 + 伪工具调用熔断测试 =====
+echo ===== 5/10 视觉上下文绑定 + 伪工具调用熔断测试 =====
 python scripts/offline_context_binding_toolcall_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 6/9 图片附件兼容测试 =====
+echo ===== 6/10 图片附件兼容测试 =====
 python scripts/offline_image_attachment_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 7/9 流式异常 + 状态隔离测试 =====
+echo ===== 7/10 流式异常 + 状态隔离测试 =====
 python scripts/offline_stream_status_isolation_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 8/9 多图片视觉上下文测试 =====
+echo ===== 8/10 多图片视觉上下文测试 =====
 python scripts/offline_multi_image_context_test.py
 if errorlevel 1 goto :failed
 
 echo.
-echo ===== 9/9 每轮隔离 + 流式恢复测试 =====
+echo ===== 9/10 每轮隔离 + 流式恢复测试 =====
 python scripts/offline_per_turn_stream_recovery_test.py
+if errorlevel 1 goto :failed
+
+echo.
+echo ===== 10/10 视觉回执 + fail-closed 证据交接测试 =====
+python scripts/offline_vision_receipt_fail_closed_test.py
 if errorlevel 1 goto :failed
 
 echo.

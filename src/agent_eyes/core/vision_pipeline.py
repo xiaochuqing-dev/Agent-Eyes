@@ -19,6 +19,7 @@ The pipeline never answers the user's question itself.
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -95,6 +96,33 @@ class CurrentTurnImage:
 
 
 @dataclass
+class VisionReceipt:
+    """Metadata-only proof of one current-turn image's evidence lifecycle."""
+
+    request_id: str
+    image_index: int
+    image_hash: str | None
+    image_source_type: str
+    is_current_turn_image: bool = True
+    cache_hit: bool = False
+    vision_provider: str = ""
+    vision_called: bool = False
+    vision_http_status: int | None = None
+    vision_raw_received: bool = False
+    vision_raw_size: int = 0
+    raw_text_length: int = 0
+    vision_parse_success: bool = False
+    visual_evidence_exists: bool = False
+    evidence_hash: str | None = None
+    evidence_injected_to_main: bool = False
+    main_payload_contains_this_hash: bool = False
+    error_type: str | None = None
+    error_message_safe: str | None = None
+    retry_count: int = 0
+    final_status: str = "pending"
+
+
+@dataclass
 class ImageClassification:
     """How the current turn's images classify against processed hashes.
 
@@ -163,6 +191,7 @@ class VisionResult:
     per_image_results: list[CurrentTurnImage] = field(default_factory=list)
     failed_current_images: list[CurrentTurnImage] = field(default_factory=list)
     multi_image_visual_context: dict[str, Any] | None = None
+    vision_receipts: list[VisionReceipt] = field(default_factory=list)
 
     @property
     def per_image_visual_contexts(self) -> list[dict[str, Any] | None]:
@@ -204,6 +233,51 @@ def _valid_packet(packet: Any) -> bool:
         if isinstance(value, list) and value:
             return True
     return False
+
+
+def _evidence_hash(packet: dict[str, Any]) -> str:
+    canonical = json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _current_turn_evidence_packet(
+    items: list[CurrentTurnImage], receipts: list[VisionReceipt], policy: str
+) -> dict[str, Any]:
+    receipt_by_index = {receipt.image_index: receipt for receipt in receipts}
+    return {
+        "type": "current_turn_visual_evidence",
+        "evidence_source": "current_turn_images",
+        "failure_policy": policy,
+        "total_images": len(items),
+        "current_turn_image_hashes": [item.image_hash for item in items if item.image_hash],
+        "evidence_hashes": [
+            receipt.evidence_hash
+            for receipt in receipts
+            if receipt.visual_evidence_exists and receipt.evidence_hash
+        ],
+        "images": [
+            {
+                "image_index": item.image_index,
+                "image_hash": item.image_hash,
+                "source_type": item.source_type,
+                "cache_hit": receipt_by_index[item.image_index].cache_hit,
+                "evidence_hash": receipt_by_index[item.image_index].evidence_hash,
+                "final_status": receipt_by_index[item.image_index].final_status,
+                "visual_context": item.visual_context,
+                "error_type": receipt_by_index[item.image_index].error_type,
+                "error": (
+                    receipt_by_index[item.image_index].error_type
+                    if receipt_by_index[item.image_index].final_status == "failed"
+                    else None
+                ),
+            }
+            for item in items
+        ],
+        "constraints": [
+            "Use only visual_context entries whose final_status is success or cached.",
+            "Do not infer content for failed images from history or other images.",
+        ],
+    }
 
 
 def _multi_image_packet(items: list[CurrentTurnImage]) -> dict[str, Any]:
@@ -268,7 +342,10 @@ def _replace_images_with_context(
                         0,
                         {
                             "type": "text",
-                            "text": "（用户发送了图片，图片内容已转换为下方视觉上下文。）",
+                            "text": (
+                                "用户本轮只上传了图片，没有额外文字。请基于当前轮视觉证据"
+                                "简要说明图片内容，并询问是否需要进一步分析。"
+                            ),
                         },
                     )
             msg = {**msg, "content": new_content}
@@ -565,6 +642,7 @@ class VisionPipeline:
         progress: ProgressFn | None = None,
         last_user_blocks: list[dict] | None = None,
         classification: ImageClassification | None = None,
+        request_id: str = "",
     ) -> VisionResult:
         """Run the vision pipeline for the CURRENT turn.
 
@@ -588,6 +666,24 @@ class VisionPipeline:
             per_image_results=items,
             failed_current_images=cls.failed_current_images,
         )
+        receipts = [
+            VisionReceipt(
+                request_id=request_id,
+                image_index=item.image_index,
+                image_hash=item.image_hash,
+                image_source_type=item.source_type,
+                vision_provider=self.settings.vision.provider,
+            )
+            for item in items
+        ]
+        result.vision_receipts = receipts
+        receipt_by_index = {receipt.image_index: receipt for receipt in receipts}
+        for item in items:
+            receipt = receipt_by_index[item.image_index]
+            if item.error:
+                receipt.error_type = "image_error"
+                receipt.error_message_safe = "图片读取或解析失败"
+                receipt.final_status = "failed"
 
         cached_count = sum(item.cache_status == "cached" for item in items)
         new_count = sum(item.cache_status == "new" for item in items)
@@ -633,21 +729,44 @@ class VisionPipeline:
                 self.packet_by_hash[item.image_hash] = cached
                 self.processed_image_hashes.add(item.image_hash)
                 self.context_by_hash[item.image_hash] = _format_packet_for_main_model(cached)
+                receipt = receipt_by_index[item.image_index]
+                receipt.cache_hit = True
+                receipt.visual_evidence_exists = True
+                receipt.vision_parse_success = True
+                receipt.evidence_hash = _evidence_hash(cached)
+                receipt.final_status = "cached"
                 continue
 
             allowed, reason = self.cost.can_run_vision_level(binding.level)
             if not allowed:
                 item.cache_status = "failed"
                 item.error = reason
+                receipt = receipt_by_index[item.image_index]
+                receipt.error_type = "budget_error"
+                receipt.error_message_safe = "视觉预算限制"
+                receipt.final_status = "failed"
                 result.failed_current_images.append(item)
                 continue
 
             if provider is None:
                 provider = make_vision_provider(self.settings.vision)
             item.whether_called_vision = True
-            call_result, parse_res = self._call_with_retry(
+            call_result, parse_res, retry_count = self._call_with_retry(
                 provider, prompt, user_text, [item.image_ref], binding
             )
+            receipt = receipt_by_index[item.image_index]
+            receipt.vision_called = True
+            receipt.retry_count = retry_count
+            receipt.vision_http_status = 200 if call_result is not None else None
+            receipt.vision_raw_received = call_result is not None
+            if call_result is not None:
+                receipt.raw_text_length = len(call_result.content or "")
+                try:
+                    receipt.vision_raw_size = len(
+                        json.dumps(call_result.raw, ensure_ascii=False, separators=(",", ":"))
+                    )
+                except (TypeError, ValueError):
+                    receipt.vision_raw_size = receipt.raw_text_length
             last_call_result = call_result
             result.vision_call = call_result
             self._log_vision(call_result, binding, [item.image_ref], parse_res)
@@ -656,6 +775,10 @@ class VisionPipeline:
                 packet = parse_res.packet
                 item.cache_status = "new"
                 item.visual_context = packet
+                receipt.vision_parse_success = True
+                receipt.visual_evidence_exists = True
+                receipt.evidence_hash = _evidence_hash(packet)
+                receipt.final_status = "success"
                 self.cache.put([item.image_hash], packet)
                 self.packet_by_hash[item.image_hash] = packet
                 self.processed_image_hashes.add(item.image_hash)
@@ -670,10 +793,18 @@ class VisionPipeline:
 
             item.cache_status = "failed"
             item.error = parse_res.message or "视觉模型未返回可用上下文。"
+            receipt.vision_parse_success = False
+            receipt.error_type = parse_res.error_kind or EK_PROVIDER_ERROR
+            receipt.error_message_safe = "视觉模型未返回可用上下文"
+            receipt.final_status = "failed"
             result.failed_current_images.append(item)
             last_error_kind = parse_res.error_kind or EK_PROVIDER_ERROR
 
         successful_items = [item for item in items if item.visual_context is not None]
+        for receipt in receipts:
+            if receipt.final_status == "pending":
+                receipt.final_status = "failed"
+                receipt.error_type = receipt.error_type or "image_error"
         if not successful_items:
             indexed_errors = "；".join(
                 f"第 {item.image_index} 张图片：{item.error or '处理失败'}"
@@ -696,6 +827,16 @@ class VisionPipeline:
             result.rewritten_messages = _strip_images_from_messages(messages)
             return result
 
+        if result.failed_current_images and self.settings.vision_failure_policy == "strict":
+            indexed_errors = "；".join(
+                f"第 {item.image_index} 张图片：{item.error or '处理失败'}"
+                for item in result.failed_current_images
+            )
+            result.error = f"当前为 strict 模式，图片识别未全部成功。{indexed_errors}"
+            result.error_kind = "image_error"
+            result.rewritten_messages = _strip_images_from_messages(messages)
+            return result
+
         result.partial = len(successful_items) != len(items) or any_parser_partial
         result.warning_kind = (
             "partial_image_failure"
@@ -715,13 +856,12 @@ class VisionPipeline:
         ]
         self.last_image_hashes = list(_dedupe_preserve_order(ordered_hashes))
 
-        if len(items) == 1 and not result.partial:
-            final_packet = successful_items[0].visual_context
-            context_text = _format_packet_for_main_model(final_packet)
-        else:
-            final_packet = _multi_image_packet(items)
+        final_packet = _current_turn_evidence_packet(
+            items, receipts, self.settings.vision_failure_policy
+        )
+        if len(items) > 1 or result.partial:
             result.multi_image_visual_context = final_packet
-            context_text = _format_packet_for_main_model(final_packet)
+        context_text = _format_packet_for_main_model(final_packet)
 
         result.packet = final_packet
         self.last_visual_context = context_text
@@ -744,7 +884,7 @@ class VisionPipeline:
     # ------------------------------------------------------------------
     def _call_with_retry(
         self, provider, prompt, user_text, refs, binding
-    ) -> tuple[ProviderCallResult | None, ParseResult]:
+    ) -> tuple[ProviderCallResult | None, ParseResult, int]:
         """Call the vision model; on a *hard* parse failure, retry once.
 
         Per spec fix section 5/6: we do NOT retry just because of overreach —
@@ -761,11 +901,11 @@ class VisionPipeline:
                 message=first,
                 parse_error_detail=first[:200],
             )
-            return None, pr
+            return None, pr, 0
         call_result = first
         verdict = inspect(call_result.content)
         if verdict.usable:
-            return call_result, verdict
+            return call_result, verdict, 0
 
         # Hard failure — one retry with a stronger constraint (spec 11.2).
         self.logger.debug("视觉模型输出无法直接解析，重试一次（加强约束）。")
@@ -774,13 +914,13 @@ class VisionPipeline:
         )
         if isinstance(retried, str):
             # Retry itself failed technically; keep the first verdict.
-            return call_result, verdict
+            return call_result, verdict, 1
         call_result2 = retried
         verdict2 = inspect(call_result2.content)
         if verdict2.usable:
-            return call_result2, verdict2
+            return call_result2, verdict2, 1
         # Still unusable after retry — return the better of the two verdicts.
-        return call_result2, (verdict2 if verdict2.packet else verdict)
+        return call_result2, (verdict2 if verdict2.packet else verdict), 1
 
     def _safe_vision_call(self, provider, prompt, user_text, refs, binding):
         try:

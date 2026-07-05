@@ -52,6 +52,8 @@ manual_proxy = ""
 progress_mode = "compact"
 # 日志模式：safe (默认, 仅元数据) | debug (+视觉上下文) | full (+完整请求响应, 含敏感信息, 慎用)
 log_mode = "safe"
+# 多图失败策略：strict (默认，任一失败则停止) | partial (仅基于成功图片继续)
+vision_failure_policy = "strict"
 # 隐私开关（默认全关，最安全）
 save_full_prompt = false
 save_images = false

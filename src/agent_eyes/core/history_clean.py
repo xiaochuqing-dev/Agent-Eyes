@@ -39,6 +39,7 @@ messages list shape.
 from __future__ import annotations
 
 import re
+import json
 from typing import Any
 
 from .tool_guard import (
@@ -228,6 +229,47 @@ def current_visual_evidence(messages: list[dict[str, Any]]) -> str | None:
         ):
             return content
     return None
+
+
+def current_visual_evidence_packet(
+    messages: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Parse the protected current-turn evidence JSON from prepared messages."""
+    evidence = current_visual_evidence(messages)
+    if evidence is None:
+        return None
+    match = re.search(r"```json\s*(\{.*\})\s*```", evidence, re.DOTALL)
+    if match is None:
+        return None
+    try:
+        packet = json.loads(match.group(1))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(packet, dict) or packet.get("type") != "current_turn_visual_evidence":
+        return None
+    return packet
+
+
+def current_visual_evidence_hashes(messages: list[dict[str, Any]]) -> list[str]:
+    """Return ordered image hashes bound to the protected current-turn packet."""
+    packet = current_visual_evidence_packet(messages)
+    if packet is None:
+        return []
+    hashes = packet.get("current_turn_image_hashes")
+    if not isinstance(hashes, list):
+        return []
+    return [value for value in hashes if isinstance(value, str) and value]
+
+
+def current_visual_evidence_ids(messages: list[dict[str, Any]]) -> list[str]:
+    """Return evidence hashes carried by the protected current-turn packet."""
+    packet = current_visual_evidence_packet(messages)
+    if packet is None:
+        return []
+    hashes = packet.get("evidence_hashes")
+    if not isinstance(hashes, list):
+        return []
+    return [value for value in hashes if isinstance(value, str) and value]
 
 
 def _clean_text_content(text: str, scrub_fake_text: bool) -> str:

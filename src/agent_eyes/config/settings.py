@@ -52,6 +52,15 @@ PROGRESS_VERBOSE = "verbose"
 PROGRESS_OFF = "off"
 ALL_PROGRESS_MODES = (PROGRESS_SILENT, PROGRESS_COMPACT, PROGRESS_VERBOSE)
 
+VISION_FAILURE_STRICT = "strict"
+VISION_FAILURE_PARTIAL = "partial"
+ALL_VISION_FAILURE_POLICIES = (VISION_FAILURE_STRICT, VISION_FAILURE_PARTIAL)
+
+
+def normalize_vision_failure_policy(value: object) -> str:
+    policy = str(value or VISION_FAILURE_STRICT).strip().lower()
+    return policy if policy in ALL_VISION_FAILURE_POLICIES else VISION_FAILURE_STRICT
+
 
 def normalize_progress_mode(value: object) -> str:
     """Normalize progress configuration while preserving the legacy off alias."""
@@ -138,6 +147,7 @@ class Settings:
     # --- Behavior ---
     progress_mode: str = PROGRESS_COMPACT
     log_mode: str = LOG_SAFE
+    vision_failure_policy: str = VISION_FAILURE_STRICT
     # Privacy: never persist full prompts/images/responses by default.
     save_full_prompt: bool = False
     save_images: bool = False
@@ -195,6 +205,7 @@ class Settings:
                 "save_images": self.save_images,
                 "save_full_response": self.save_full_response,
                 "tool_mode": self.tool_mode,
+                "vision_failure_policy": self.vision_failure_policy,
             },
             "budget": {
                 "soft_budget": self.budget.soft_budget,
@@ -244,6 +255,9 @@ class Settings:
         s.save_images = bool(beh.get("save_images", s.save_images))
         s.save_full_response = bool(
             beh.get("save_full_response", s.save_full_response)
+        )
+        s.vision_failure_policy = normalize_vision_failure_policy(
+            beh.get("vision_failure_policy", s.vision_failure_policy)
         )
         # tool_mode (new) with backwards-compat for the legacy
         # tool_guard_constraint bool: an old config that set
@@ -312,6 +326,10 @@ class Settings:
         if "tool_mode" in patch:
             from ..core.tool_guard import normalize_tool_mode
             self.tool_mode = normalize_tool_mode(patch["tool_mode"])
+        if "vision_failure_policy" in patch:
+            self.vision_failure_policy = normalize_vision_failure_policy(
+                patch["vision_failure_policy"]
+            )
         if "local_port" in patch:
             self.local_port = int(patch["local_port"])
         if "local_api_key" in patch:
@@ -360,6 +378,7 @@ class Settings:
             "",
             f"进度提示: {self.progress_mode} | 日志模式: {self.log_mode}",
             f"工具模式: {self.tool_mode}",
+            f"多图失败策略: {self.vision_failure_policy}",
             f"缓存: enabled={self.cache_enabled} (max {self.cache_max_entries})",
             f"超时: vision={self.vision_timeout}s main={self.main_timeout}s",
             f"预算: soft={self.budget.soft_budget} hard={self.budget.hard_budget} CNY",

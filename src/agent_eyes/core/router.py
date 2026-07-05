@@ -13,7 +13,7 @@ reasoning + content deltas, so the user never sees a silent hang.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Iterator
 
 from ..config.settings import (
@@ -24,7 +24,12 @@ from ..config.settings import (
 )
 from ..core.cost import CallCost, CostTracker
 from ..core.privacy import PrivacyGate
-from ..core.history_clean import clean_history_for_main_model, current_visual_evidence
+from ..core.history_clean import (
+    clean_history_for_main_model,
+    current_visual_evidence,
+    current_visual_evidence_hashes,
+    current_visual_evidence_ids,
+)
 from ..core.request_state import RequestState
 from ..core.tool_guard import (
     _NO_TOOLS_CONSTRAINT,
@@ -44,7 +49,7 @@ from ..core.vision_levels import (
     get_binding,
     preset_name_for,
 )
-from ..core.vision_pipeline import ProgressFn, VisionPipeline
+from ..core.vision_pipeline import ProgressFn, VisionPipeline, VisionReceipt
 from ..logs.usage_logger import UsageLogger
 from ..providers.base import ProviderCallResult, ProviderError
 from ..providers.main_provider import make_main_provider
@@ -159,6 +164,142 @@ class Router:
             f"fallback_success={str(state.fallback_success).lower()} "
             f"cleanup_done={str(state.cleanup_done).lower()}"
         )
+        self.logger.diagnostic(
+            "request_lifecycle",
+            request_id=state.request_id,
+            route=state.route,
+            current_turn_has_image=state.current_turn_has_image,
+            current_turn_images_count=state.current_turn_images_count,
+            current_turn_image_hashes=state.current_turn_image_hashes,
+            evidence_hashes=state.evidence_hashes,
+            main_payload_evidence_hashes=state.main_payload_evidence_hashes,
+            fallback_attempted=state.fallback_attempted,
+            fallback_payload_has_visual_evidence=state.fallback_payload_has_visual_evidence,
+            fallback_success=state.fallback_success,
+            fail_closed_triggered=state.fail_closed_triggered,
+            fail_closed_reason=state.fail_closed_reason,
+            cleanup_done=state.cleanup_done,
+        )
+
+    def _record_vision_receipts(self, state: RequestState) -> None:
+        for receipt in state.vision_receipts:
+            self.logger.diagnostic("vision_receipt", **receipt)
+
+    def _cached_receipts_for_hashes(
+        self,
+        state: RequestState,
+        image_hashes: list[str],
+        prepared_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        evidence_hashes = current_visual_evidence_ids(prepared_messages)
+        receipts: list[dict[str, Any]] = []
+        for index, image_hash in enumerate(image_hashes, start=1):
+            evidence_hash = evidence_hashes[index - 1] if index <= len(evidence_hashes) else None
+            receipts.append(
+                asdict(
+                    VisionReceipt(
+                        request_id=state.request_id,
+                        image_index=index,
+                        image_hash=image_hash,
+                        image_source_type="image_hash",
+                        cache_hit=True,
+                        vision_provider=self.settings.vision.provider,
+                        vision_called=False,
+                        vision_parse_success=True,
+                        visual_evidence_exists=bool(evidence_hash),
+                        evidence_hash=evidence_hash,
+                        final_status="cached" if evidence_hash else "failed",
+                        error_type=None if evidence_hash else "cache_invalid",
+                        error_message_safe=None if evidence_hash else "缓存视觉证据缺失",
+                    )
+                )
+            )
+        return receipts
+
+    def _validate_main_visual_evidence(
+        self,
+        state: RequestState,
+        final_messages: list[dict[str, Any]],
+    ) -> tuple[bool, str]:
+        """Validate current-turn receipts and prepared payload as one hard gate."""
+        payload_image_hashes = current_visual_evidence_hashes(final_messages)
+        payload_evidence_hashes = current_visual_evidence_ids(final_messages)
+        state.main_payload_evidence_hashes = list(payload_evidence_hashes)
+        state.main_payload_has_visual_evidence = bool(payload_image_hashes)
+        state.visual_evidence_injected = bool(payload_evidence_hashes)
+
+        receipts = state.vision_receipts
+        successful_statuses = {"success", "cached"}
+        successful = [r for r in receipts if r.get("final_status") in successful_statuses]
+        failed = [r for r in receipts if r.get("final_status") not in successful_statuses]
+        expected_evidence_hashes = [
+            str(r["evidence_hash"])
+            for r in successful
+            if r.get("evidence_hash")
+        ]
+        state.evidence_hashes = list(expected_evidence_hashes)
+
+        for receipt in receipts:
+            image_hash = receipt.get("image_hash")
+            evidence_hash = receipt.get("evidence_hash")
+            receipt["main_payload_contains_this_hash"] = bool(
+                image_hash and image_hash in payload_image_hashes
+            )
+            receipt["evidence_injected_to_main"] = bool(
+                receipt.get("final_status") in successful_statuses
+                and evidence_hash
+                and evidence_hash in payload_evidence_hashes
+            )
+
+        reason = ""
+        if state.current_turn_has_image:
+            if len(receipts) != state.current_turn_images_count:
+                reason = "vision_receipt_count_mismatch"
+            elif state.current_turn_image_hashes != payload_image_hashes:
+                reason = "current_turn_image_hash_mismatch"
+            elif expected_evidence_hashes != payload_evidence_hashes:
+                reason = "evidence_hash_mismatch"
+            elif any(
+                not (r.get("cache_hit") or r.get("vision_raw_received"))
+                or not r.get("visual_evidence_exists")
+                or not r.get("evidence_injected_to_main")
+                or not r.get("main_payload_contains_this_hash")
+                for r in successful
+            ):
+                reason = "receipt_evidence_incomplete"
+            elif self.settings.vision_failure_policy == "strict" and failed:
+                reason = "strict_image_failure"
+            elif not successful:
+                reason = "no_visual_evidence"
+
+        valid = not reason
+        state.fail_closed_triggered = not valid
+        state.fail_closed_reason = reason
+        self.logger.diagnostic(
+            "main_visual_evidence_validation",
+            request_id=state.request_id,
+            route=state.route,
+            current_turn_has_image=state.current_turn_has_image,
+            current_turn_images_count=state.current_turn_images_count,
+            current_turn_image_hashes=state.current_turn_image_hashes,
+            vision_receipts_count=len(receipts),
+            vision_success_hashes=[r.get("image_hash") for r in successful],
+            cache_hit_hashes=[r.get("image_hash") for r in receipts if r.get("cache_hit")],
+            failed_image_hashes=[r.get("image_hash") for r in failed],
+            current_turn_visual_evidence_exists=current_visual_evidence(final_messages) is not None,
+            evidence_hashes=expected_evidence_hashes,
+            evidence_image_count=len(successful),
+            evidence_injected_to_main=state.visual_evidence_injected,
+            main_payload_has_visual_evidence=state.main_payload_has_visual_evidence,
+            main_payload_evidence_hashes=payload_evidence_hashes,
+            payload_after_history_clean_has_evidence=bool(payload_image_hashes),
+            payload_after_truncation_has_evidence=bool(payload_image_hashes),
+            fallback_attempted=state.fallback_attempted,
+            fallback_payload_has_visual_evidence=state.fallback_payload_has_visual_evidence,
+            fail_closed_triggered=state.fail_closed_triggered,
+            fail_closed_reason=reason,
+        )
+        return valid, reason
 
     def _merge_hash_references(self, scan, cls) -> list[str]:
         """Classify explicit hash-only image references against bound contexts."""
@@ -539,8 +680,14 @@ class Router:
                 progress=None,
                 last_user_blocks=last_user_blocks,
                 classification=cls,
+                request_id=state.request_id,
             )
+            state.vision_receipts = [asdict(receipt) for receipt in vres.vision_receipts]
             if vres.error:
+                state.fail_closed_triggered = True
+                state.fail_closed_reason = vres.error_kind or "image_error"
+                self._validate_main_visual_evidence(state, [])
+                self._record_vision_receipts(state)
                 return RoutedResponse(
                     content="",
                     model=model,
@@ -582,6 +729,9 @@ class Router:
             forward_messages = reused
             had_images = True
             vision_used = False
+            state.vision_receipts = self._cached_receipts_for_hashes(
+                state, cls.known_hashes, reused
+            )
         elif user_refs_prev and self.pipeline.has_processed_any_image():
             state.should_reuse_last_visual_context = True
             # No image in this turn at all, but the user explicitly points back
@@ -632,15 +782,16 @@ class Router:
             status_suppressed=not self._progress_verbose() and not has_new_image,
         )
 
-        provider = self._main_provider()
-        state.should_call_main = True
         try:
             final_messages = self._prepare_main_messages(forward_messages, messages)
             evidence = current_visual_evidence(final_messages)
             state.current_turn_visual_evidence = evidence
-            state.visual_evidence_injected = evidence is not None
-            state.main_payload_has_visual_evidence = evidence is not None
-            if state.current_turn_has_image and evidence is None:
+            valid_evidence, _reason = self._validate_main_visual_evidence(
+                state, final_messages
+            )
+            if state.vision_receipts:
+                self._record_vision_receipts(state)
+            if not valid_evidence:
                 return RoutedResponse(
                     content="",
                     model=model,
@@ -650,6 +801,8 @@ class Router:
                     vision_used=vision_used,
                     response_mode=ROUTE_TO_MAIN,
                 )
+            provider = self._main_provider()
+            state.should_call_main = True
             res = provider.forward(final_messages, **self._main_kwargs(request))
         except ProviderError as exc:
             self._log_main(0, 0, had_images, success=False, error=str(exc), kind=exc.kind)
@@ -777,12 +930,18 @@ class Router:
                 progress=collect if self._progress_visual() else None,
                 last_user_blocks=last_user_blocks,
                 classification=cls,
+                request_id=state.request_id,
             )
+            state.vision_receipts = [asdict(receipt) for receipt in vres.vision_receipts]
             for p in collected:
                 progress_emitted = True
                 state.progress_emitted = True
                 yield {"progress": p}
             if vres.error:
+                state.fail_closed_triggered = True
+                state.fail_closed_reason = vres.error_kind or "image_error"
+                self._validate_main_visual_evidence(state, [])
+                self._record_vision_receipts(state)
                 yield {"error": vres.error, "error_kind": vres.error_kind or "provider_error"}
                 return
             had_images = vres.packet is not None
@@ -814,6 +973,9 @@ class Router:
             forward_messages = reused
             had_images = True
             route_decision = "reuse_current_image"
+            state.vision_receipts = self._cached_receipts_for_hashes(
+                state, cls.known_hashes, reused
+            )
         elif user_refs_prev and self.pipeline.has_processed_any_image():
             state.should_reuse_last_visual_context = True
             # No image this turn but user references the previous one: reuse
@@ -869,9 +1031,12 @@ class Router:
         main_kwargs = self._main_kwargs(request)
         evidence = current_visual_evidence(final_messages)
         state.current_turn_visual_evidence = evidence
-        state.visual_evidence_injected = evidence is not None
-        state.main_payload_has_visual_evidence = evidence is not None
-        if state.current_turn_has_image and evidence is None:
+        valid_evidence, _reason = self._validate_main_visual_evidence(
+            state, final_messages
+        )
+        if state.vision_receipts:
+            self._record_vision_receipts(state)
+        if not valid_evidence:
             yield {
                 "error": "检测到当前轮图片，但主模型请求缺少视觉证据。",
                 "error_kind": "image_error",
@@ -945,6 +1110,9 @@ class Router:
                 self._log_main(pt, ct, had_images, success=False, error=str(exc), kind=exc.kind)
                 if exc.kind == "provider_stream_error" and not state.first_token_received:
                     state.fallback_attempted = True
+                    state.fallback_payload_has_visual_evidence = bool(
+                        current_visual_evidence_hashes(final_messages)
+                    )
                     try:
                         fallback = provider.forward(final_messages, **main_kwargs)
                     except ProviderError as fallback_exc:
@@ -1002,6 +1170,9 @@ class Router:
                 )
                 if not state.first_token_received:
                     state.fallback_attempted = True
+                    state.fallback_payload_has_visual_evidence = bool(
+                        current_visual_evidence_hashes(final_messages)
+                    )
                     try:
                         fallback = provider.forward(final_messages, **main_kwargs)
                     except Exception as fallback_exc:  # noqa: BLE001
@@ -1152,6 +1323,12 @@ def _reuse_rewritten_messages_for_hashes(
     context_text = pipeline.reuse_context_for_hashes(image_hashes)
     if context_text is None:
         return None
+    if not image_hashes:
+        context_text = context_text.replace(
+            '"evidence_source": "current_turn_images"',
+            '"evidence_source": "historical_images"',
+            1,
+        )
     base_messages = pipeline.strip_images(messages) if image_hashes else messages
     return pipeline.inject_reused_context(base_messages, context_text)
 

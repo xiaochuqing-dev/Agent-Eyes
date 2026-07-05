@@ -22,6 +22,9 @@ class RequestState:
     current_turn_images_count: int = 0
     current_turn_image_hashes: list[str] = field(default_factory=list)
     current_turn_visual_evidence: str | None = None
+    vision_receipts: list[dict[str, Any]] = field(default_factory=list)
+    evidence_hashes: list[str] = field(default_factory=list)
+    main_payload_evidence_hashes: list[str] = field(default_factory=list)
     explicit_reference_previous_image: bool = False
     should_reuse_last_visual_context: bool = False
     should_use_pure_text: bool = False
@@ -36,6 +39,9 @@ class RequestState:
     progress_emitted: bool = False
     fallback_attempted: bool = False
     fallback_success: bool = False
+    fallback_payload_has_visual_evidence: bool = False
+    fail_closed_triggered: bool = False
+    fail_closed_reason: str = ""
     stream_closed: bool = False
     cleanup_done: bool = False
     stream_buffer: list[str] = field(default_factory=list, repr=False)

@@ -137,6 +137,7 @@ class RecordingMain:
 def _make_router():
     settings = Settings()
     settings.cache_enabled = True
+    settings.vision_failure_policy = "partial"
     settings.progress_mode = "compact"
     settings.vision = ProviderConfig(
         provider="fake", api_key="k", base_url="https://vision.invalid", model="vision", net_mode=NET_DIRECT
