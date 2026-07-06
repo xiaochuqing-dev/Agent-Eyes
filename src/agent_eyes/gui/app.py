@@ -755,9 +755,9 @@ class AgentEyesApp:
     # ==================================================================
     # Actions
     # ==================================================================
-    def on_save(self):
-        if not messagebox.askyesno("确认保存", "确认保存当前配置吗？"):
-            return
+    def on_save(self, confirm: bool = True, show_success_message: bool = True) -> bool:
+        if confirm and not messagebox.askyesno("确认保存", "确认保存当前配置吗？"):
+            return False
         new = self._collect_settings()
         # Warn when enabling full log mode (spec 14).
         if new.log_mode == LOG_FULL:
@@ -765,7 +765,7 @@ class AgentEyesApp:
                 "确认开启 full 日志",
                 "full 日志模式会记录完整请求和响应（含敏感信息）。仅建议用于兼容性排查，且应在排查后关闭。\n\n确认开启？",
             ):
-                return
+                return False
         commit_settings(new)
         self.settings = new
         # Gateway context must rebuild to pick up new settings.
@@ -776,7 +776,9 @@ class AgentEyesApp:
             pass
         self._refresh_summary()
         self.set_status("配置已保存。")
-        messagebox.showinfo("保存成功", "配置已保存。")
+        if show_success_message:
+            messagebox.showinfo("保存成功", "配置已保存。")
+        return True
 
     def on_reset(self):
         """Reset the form to the last saved config (discard unsaved edits)."""
@@ -864,8 +866,9 @@ class AgentEyesApp:
     def on_start(self):
         if self._gateway_state in ("starting", "running", "stopping"):
             return  # spec 4.6: do not double-start
-        # Persist current form values before starting so the gateway uses them.
-        self.on_save()
+        # 启动前静默保存，避免启动按钮弹出多余确认。
+        if not self.on_save(confirm=False, show_success_message=False):
+            return
         s = self._collect_settings()
         host = s.local_host
         port = s.local_port
