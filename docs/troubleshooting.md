@@ -67,6 +67,11 @@ agent-eyes test --target full
 ### 13. stream 处理失败
 - 检查主模型供应商是否支持 SSE 流式。
 - 查看日志中的 `stream_error`。
+- Codex 出现 `stream closed before response.completed` 时，先确认 Base URL 以 `/v1` 结尾，并直接检查 `/v1/health` 与 `/v1/models`。
+- 开启 `AGENT_EYES_DEBUG_RESPONSES=1` 后复现，可查看 `~/.agent-eyes/data/responses_debug.log` 中的脱敏请求摘要和 SSE 事件顺序；排查后关闭该变量。
+- 正常 Responses 流应依次包含 `response.created`、至少一个 `response.output_text.delta`、`response.completed`，随后连接结束。
+- 出现 `tools[0]: missing field function` 表示客户端的 Responses 工具定义未转换为上游 Chat Completions 结构；请确认运行的是包含 Codex 工具转换修复的版本。
+- 默认不会保存完整 Codex 请求体；不要通过记录原始 prompt、图片数据或 Authorization header 来排查。
 
 ### 14. 视觉识别强度配置错配
 - V1.0 不允许 `low detail + rich prompt` 这类错配——强度选项已强绑定底层参数。

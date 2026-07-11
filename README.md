@@ -217,19 +217,41 @@ Model:    agent-eyes-main-vision
 
 当前轮只要包含图片附件，就会按图片 hash 调用视觉模型或复用该图片绑定的视觉上下文；缓存命中不会被误判为纯文本。无图时仅在用户明确追问上一张图片时复用旧视觉上下文。
 
+### 协议与稳定状态
+
+| 客户端 | 协议 | Endpoint | 当前状态 |
+|---|---|---|---|
+| ZCode | OpenAI Chat Completions | `/v1/chat/completions` | 稳定基线 `zcode-chat-stable-v0.1` |
+| Codex | OpenAI Responses | `/v1/responses` | 基础连通性已通过 Codex CLI 0.144.1 实测 |
+
+`zcode-chat-stable-v0.1` 是开始 Codex 和后续协议开发前的 ZCode 回滚点，不应移动或覆盖。
+
 ### Codex 接入说明（V1.1）
 
-Codex 桌面版 / Codex CLI 调用自定义模型时使用 **Responses API**（`POST /v1/responses`），而非 Chat Completions。Agent Eyes V1.1 已新增 `/v1/responses` 兼容层，Codex 可像 ZCode 一样接入：
+Codex 自定义模型使用 **Responses API**（`POST /v1/responses`），而非 Chat Completions。先启动 Agent Eyes，再在 Codex 的 `config.toml` 中配置自定义 provider：
 
-```
-Base URL: http://127.0.0.1:8866/v1
-API Key:  agent-eyes-local
-Model:    agent-eyes-main-vision   或   agent-eyes-vision-direct
+```toml
+model_provider = "agent_eyes"
+model = "agent-eyes-main-vision"
+
+[model_providers.agent_eyes]
+name = "Agent Eyes"
+base_url = "http://127.0.0.1:8866/v1"
+wire_api = "responses"
+requires_openai_auth = true
 ```
 
-- 非流式与流式（`stream=true`）均支持，返回 Responses API 风格事件。
-- 纯文本与图文请求均走与 `/v1/chat/completions` 相同的双路由（main / direct）。
-- `/v1/chat/completions`、`/v1/models`、`/v1/health` 不受影响，ZCode 等现有客户端接入方式不变。
+本地网关接入信息仍为 Base URL `http://127.0.0.1:8866/v1`、API Key `agent-eyes-local`、模型 `agent-eyes-main-vision` 或 `agent-eyes-vision-direct`。Codex 自定义 provider 需要可用的认证状态，但 Agent Eyes 不会把 Codex 的认证信息转发给主模型供应商。
+
+当前已验证：
+
+- 非流式与流式纯文本、明确的 `response.completed`、连续请求隔离和长流完整结束。
+- Codex CLI 0.144.1 经 Agent Eyes 调用真实 DeepSeek 上游。
+- 基础 PNG 图文请求进入现有视觉核心，并经 MiniMax + DeepSeek 返回结果。
+- Responses 函数工具定义会转换为 Chat Completions 上游可接受的结构。
+- `/v1/chat/completions`、`/v1/models`、`/v1/health` 和 ZCode 回归保持通过。
+
+当前限制：Codex Desktop 未单独认证；Responses 的 namespace、web search、端到端工具调用、高级状态续接和长会话尚未完整认证。不要把当前状态视为完整 Responses API 实现。
 
 ## 11. Provider 配置说明
 

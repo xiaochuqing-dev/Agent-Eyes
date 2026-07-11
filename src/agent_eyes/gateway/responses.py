@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os as _os
+import queue
 import threading
 import time
 import uuid
@@ -87,15 +88,65 @@ def responses_request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     for k in ("temperature", "top_p"):
         if body.get(k) is not None:
             chat_body[k] = body[k]
-    # Forward real tool fields so Codex keeps its tool-calling capability.
-    # The Router's strip_tool_fields() will remove them ONLY in disabled mode,
-    # so forwarding them here is safe and correct for passthrough /
-    # block_fake_text_only (the default for ZCode / Codex).
-    for k in ("tools", "tool_choice", "parallel_tool_calls"):
-        if body.get(k) is not None:
-            chat_body[k] = body[k]
+    # Responses uses flat function definitions while Chat Completions nests
+    # each definition under ``function``. Convert the compatible subset so an
+    # OpenAI-compatible upstream does not reject Codex's request schema.
+    tools = _responses_tools_to_chat(body.get("tools"))
+    if tools:
+        chat_body["tools"] = tools
+        tool_choice = _responses_tool_choice_to_chat(body.get("tool_choice"))
+        if tool_choice is not None:
+            chat_body["tool_choice"] = tool_choice
+        if body.get("parallel_tool_calls") is not None:
+            chat_body["parallel_tool_calls"] = body["parallel_tool_calls"]
 
     return chat_body
+
+
+def _responses_tools_to_chat(raw_tools: Any) -> list[dict[str, Any]]:
+    """Convert Responses function tools to Chat Completions definitions.
+
+    Namespace, web-search, and other Responses-only tool types require a full
+    result bridge and are intentionally left out of this minimal adapter.
+    """
+    if not isinstance(raw_tools, list):
+        return []
+    converted: list[dict[str, Any]] = []
+    for tool in raw_tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        nested = tool.get("function")
+        if isinstance(nested, dict) and nested.get("name"):
+            converted.append({"type": "function", "function": dict(nested)})
+            continue
+        name = tool.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        function: dict[str, Any] = {
+            "name": name,
+            "parameters": tool.get("parameters")
+            if isinstance(tool.get("parameters"), dict)
+            else {"type": "object", "properties": {}},
+        }
+        if isinstance(tool.get("description"), str):
+            function["description"] = tool["description"]
+        if tool.get("strict") is not None:
+            function["strict"] = bool(tool["strict"])
+        converted.append({"type": "function", "function": function})
+    return converted
+
+
+def _responses_tool_choice_to_chat(raw_choice: Any) -> Any:
+    """Convert a named Responses function choice; preserve string choices."""
+    if isinstance(raw_choice, str):
+        return raw_choice
+    if not isinstance(raw_choice, dict) or raw_choice.get("type") != "function":
+        return None
+    nested = raw_choice.get("function")
+    name = nested.get("name") if isinstance(nested, dict) else raw_choice.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    return {"type": "function", "function": {"name": name}}
 
 
 def _extract_text_from_item(item: Any) -> str:
@@ -444,62 +495,100 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 4. Run router.handle() in a background thread; heartbeat while waiting ----
+    # ---- 4. Consume the shared Router stream in a background thread. ----
+    # The queue lets this adapter send heartbeats while the provider is waiting
+    # without replacing Router.handle_stream's cleanup and per-turn isolation.
     text = ""
-    reasoning = ""
     usage: dict[str, int] = {}
     failed = False
     fail_msg = ""
     fail_layer = "responses_adapter"
-    result_holder: dict[str, Any] = {}
+    stream_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+    stop_event = threading.Event()
+    router_stream = None
+
+    def _text_delta(delta_text: str) -> str:
+        return _sse(
+            "response.output_text.delta",
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": _next_seq(),
+                "item_id": msg_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": delta_text,
+            },
+        )
 
     if fake_ok:
         text = "ok"
         _diag_log("FAKE_OK: skipping providers, returning 'ok'")
+        yield _text_delta(text)
     else:
         inner_request = dict(request)
-        inner_request["stream"] = False
+        inner_request["stream"] = True
 
-        def _do_handle():
+        def _consume_router_stream():
+            nonlocal router_stream
             try:
-                result_holder["resp"] = router.handle(inner_request)
+                router_stream = router.handle_stream(inner_request)
+                for delta in router_stream:
+                    if stop_event.is_set():
+                        break
+                    stream_queue.put(("delta", delta))
             except Exception as exc:  # noqa: BLE001
-                result_holder["exc"] = exc
+                stream_queue.put(("exception", exc))
+            finally:
+                if router_stream is not None:
+                    close = getattr(router_stream, "close", None)
+                    if callable(close):
+                        close()
+                stream_queue.put(("done", None))
 
-        worker = threading.Thread(target=_do_handle, daemon=True)
+        worker = threading.Thread(target=_consume_router_stream, daemon=True)
         worker.start()
-        _diag_log("worker thread started, waiting with heartbeat...")
+        _diag_log("shared router stream worker started")
 
         heartbeat_interval = 1.5
-        while worker.is_alive():
-            yield ": keepalive\n\n"
-            worker.join(timeout=heartbeat_interval)
+        try:
+            while True:
+                try:
+                    kind, payload = stream_queue.get(timeout=heartbeat_interval)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
 
-        if "exc" in result_holder:
-            fail_layer = "router"
-            fail_msg = f"router error: {type(result_holder['exc']).__name__}: {result_holder['exc']}"
-            failed = True
-            _diag_log(f"ERROR layer={fail_layer}: {fail_msg}")
-            _log_error(f"ERROR layer={fail_layer}: {str(fail_msg)[:300]}")
+                if kind == "done":
+                    break
+                if kind == "exception":
+                    failed = True
+                    fail_layer = "router"
+                    fail_msg = f"router error: {type(payload).__name__}: {payload}"
+                    break
+
+                delta = payload if isinstance(payload, dict) else {}
+                if delta.get("error"):
+                    failed = True
+                    fail_msg = str(delta["error"])
+                    fail_layer = str(delta.get("error_kind") or "provider_error")
+                    break
+                delta_text = delta.get("content")
+                if delta.get("progress"):
+                    delta_text = str(delta["progress"]) + "\n"
+                if delta_text:
+                    delta_text = str(delta_text)
+                    text += delta_text
+                    yield _text_delta(delta_text)
+                if delta.get("usage"):
+                    usage = delta["usage"]
+        finally:
+            stop_event.set()
+
+        if failed:
+            _diag_log(f"ERROR layer={fail_layer}: {str(fail_msg)[:120]}")
+            _log_error(f"ERROR layer={fail_layer} msg={str(fail_msg)[:300]}")
         else:
-            resp = result_holder.get("resp")
-            if resp is not None and getattr(resp, "error", None):
-                failed = True
-                fail_msg = resp.error
-                fail_layer = getattr(resp, "error_kind", "provider_error") or "provider_error"
-                _diag_log(f"ERROR layer={fail_layer}: {str(fail_msg)[:120]}")
-                _log_error(f"ERROR layer={fail_layer} msg={str(fail_msg)[:300]}")
-            elif resp is not None:
-                text = resp.content or ""
-                reasoning = getattr(resp, "reasoning", "") or ""
-                usage = resp.usage or {}
-                _diag_log(f"OK text_len={len(text)} usage={usage}")
-            else:
-                failed = True
-                fail_msg = "internal: no response from router"
-                fail_layer = "router"
-                _diag_log(f"ERROR layer={fail_layer}: no response")
-                _log_error(f"ERROR layer={fail_layer}: no response from router")
+            _diag_log(f"OK text_len={len(text)} usage={usage}")
 
     # ---- 5. error path ----
     if failed:
@@ -526,34 +615,7 @@ def responses_sse_stream(
             _diag_log("SENT [DONE] (error path)")
         return
 
-    # ---- 6. output_text.delta (reasoning + text, chunked) ----
-    if reasoning:
-        yield _sse(
-            "response.output_text.delta",
-            {
-                "type": "response.output_text.delta",
-                "sequence_number": _next_seq(),
-                "item_id": msg_id,
-                "output_index": 0,
-                "content_index": 0,
-                "delta": reasoning,
-            },
-        )
-    if text:
-        for i in range(0, len(text), 1000):
-            yield _sse(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "sequence_number": _next_seq(),
-                    "item_id": msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": text[i : i + 1000],
-                },
-            )
-
-    # ---- 7. output_text.done ----
+    # ---- 6. output_text.done ----
     yield _sse(
         "response.output_text.done",
         {
@@ -566,7 +628,7 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 8. content_part.done ----
+    # ---- 7. content_part.done ----
     yield _sse(
         "response.content_part.done",
         {
@@ -579,7 +641,7 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 9. output_item.done ----
+    # ---- 8. output_item.done ----
     yield _sse(
         "response.output_item.done",
         {
@@ -596,7 +658,7 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 10. response.completed ----
+    # ---- 9. response.completed ----
     completed_usage = {
         "input_tokens": int(usage.get("prompt_tokens", 0)),
         "output_tokens": int(usage.get("completion_tokens", 0)),
@@ -616,7 +678,7 @@ def responses_sse_stream(
         f"output[0].status={completed_data['response']['output'][0]['status']}"
     )
 
-    # ---- 11. [DONE] (optional, controlled by AGENT_EYES_RESPONSES_SEND_DONE) ----
+    # ---- 10. [DONE] (optional, controlled by AGENT_EYES_RESPONSES_SEND_DONE) ----
     if send_done:
         yield "data: [DONE]\n\n"
         _diag_log("SENT [DONE] (success path)")

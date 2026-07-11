@@ -185,6 +185,40 @@ def test_responses_array_input():
     R.check("数组input可用", r.status_code == 200, str(r.status_code))
 
 
+def test_responses_tool_conversion():
+    print("[6b] Responses 扁平函数工具转换为 Chat Completions 结构")
+    from agent_eyes.gateway.responses import responses_request_to_chat
+    converted = responses_request_to_chat({
+        "model": "agent-eyes-main-vision",
+        "input": "hi",
+        "tools": [
+            {
+                "type": "function",
+                "name": "shell_command",
+                "description": "Run a command",
+                "strict": False,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+            {"type": "namespace", "name": "multi_agent_v1", "tools": []},
+            {"type": "web_search", "external_web_access": True},
+        ],
+        "tool_choice": {"type": "function", "name": "shell_command"},
+        "parallel_tool_calls": False,
+    })
+    tools = converted.get("tools", [])
+    R.check("只保留兼容函数工具", len(tools) == 1, str(tools))
+    R.check("函数定义已嵌套", tools[0].get("function", {}).get("name") == "shell_command")
+    R.check("参数结构保留", tools[0]["function"]["parameters"].get("required") == ["command"])
+    R.check("命名tool_choice已转换", converted.get("tool_choice") == {
+        "type": "function", "function": {"name": "shell_command"}
+    })
+    R.check("parallel_tool_calls保留", converted.get("parallel_tool_calls") is False)
+
+
 def test_responses_error():
     print("[7] 错误请求返回清晰错误")
     app, vh, mh = _make_app()
@@ -290,7 +324,9 @@ def test_responses_stream_error():
         timeout = 5
         def forward(self, messages, **kw):
             raise ProviderError("连接失败: provider down", status=502, kind="provider_error")
-        def forward_stream(self, messages, **kw): yield {"content": "x"}
+        def forward_stream(self, messages, **kw):
+            raise ProviderError("连接失败: provider down", status=502, kind="provider_error")
+            yield  # pragma: no cover - keep this a generator
     router_mod.make_main_provider = lambda p: FailMain()
     pipeline_mod.make_vision_provider = lambda p: FailMain()
     import agent_eyes.gateway.openai_gateway as gw
@@ -353,7 +389,10 @@ def test_responses_heartbeat():
         def forward(self, messages, **kw):
             time.sleep(2.5)
             return ProviderCallResult(content="slow-ok", usage={"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}, finish_reason="stop")
-        def forward_stream(self, messages, **kw): yield {"content": "x"}
+        def forward_stream(self, messages, **kw):
+            time.sleep(2.5)
+            yield {"content": "slow-ok"}
+            yield {"finish_reason": "stop", "usage": {"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
     router_mod.make_main_provider = lambda p: SlowMain()
     pipeline_mod.make_vision_provider = lambda p: SlowMain()
     import agent_eyes.gateway.openai_gateway as gw
@@ -375,6 +414,40 @@ def test_responses_heartbeat():
     if p.exists(): p.unlink()
 
 
+def test_responses_repeated_requests():
+    print("[15] 连续请求保持独立并各自完整结束")
+    app, vh, mh = _make_app(main_text="repeat-ok")
+    c = TestClient(app)
+    response_ids = []
+    for i in range(3):
+        r = c.post("/v1/responses", json={"model": "agent-eyes-main-vision", "input": f"turn-{i}"})
+        j = r.json()
+        response_ids.append(j.get("id"))
+        R.check(f"第{i + 1}轮200", r.status_code == 200, str(r.status_code))
+        R.check(f"第{i + 1}轮completed", j.get("status") == "completed")
+        R.check(f"第{i + 1}轮文本独立", j.get("output", [{}])[0].get("content", [{}])[0].get("text") == "repeat-ok")
+    R.check("三轮response id不同", len(set(response_ids)) == 3, str(response_ids))
+
+
+def test_responses_does_not_persist_raw_request():
+    print("[16] Responses 默认不持久化完整原始请求")
+    import tempfile
+    import agent_eyes.config.storage as storage_mod
+    original = storage_mod.default_data_dir
+    with tempfile.TemporaryDirectory() as td:
+        storage_mod.default_data_dir = lambda: Path(td)
+        try:
+            app, vh, mh = _make_app(main_text="privacy-ok")
+            r = TestClient(app).post(
+                "/v1/responses",
+                json={"model": "agent-eyes-main-vision", "input": "private prompt"},
+            )
+            R.check("隐私请求返回200", r.status_code == 200, str(r.status_code))
+            R.check("未创建codex_raw_request.json", not (Path(td) / "codex_raw_request.json").exists())
+        finally:
+            storage_mod.default_data_dir = original
+
+
 def main() -> int:
     print("Agent Eyes — 离线 Responses API 兼容测试 (不调用任何真实 API)")
     print()
@@ -389,6 +462,8 @@ def main() -> int:
     test_responses_instructions()
     print()
     test_responses_array_input()
+    print()
+    test_responses_tool_conversion()
     print()
     test_responses_error()
     print()
@@ -405,6 +480,10 @@ def main() -> int:
     test_responses_fake_ok()
     print()
     test_responses_heartbeat()
+    print()
+    test_responses_repeated_requests()
+    print()
+    test_responses_does_not_persist_raw_request()
     p = Path(__file__).resolve().parent / "_offline_resp_usage.jsonl"
     if p.exists():
         p.unlink()
