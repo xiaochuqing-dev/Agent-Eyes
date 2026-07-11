@@ -222,7 +222,7 @@ Model:    agent-eyes-main-vision
 | 客户端 | 协议 | Endpoint | 当前状态 |
 |---|---|---|---|
 | ZCode | OpenAI Chat Completions | `/v1/chat/completions` | 稳定基线 `zcode-chat-stable-v0.1` |
-| Codex | OpenAI Responses | `/v1/responses` | 基础连通性已通过 Codex CLI 0.144.1 实测 |
+| Codex | OpenAI Responses | `/v1/responses` | 真实 Agent 工具工作流 beta，已通过 Codex CLI 实测 |
 
 `zcode-chat-stable-v0.1` 是开始 Codex 和后续协议开发前的 ZCode 回滚点，不应移动或覆盖。
 
@@ -246,12 +246,13 @@ requires_openai_auth = true
 当前已验证：
 
 - 非流式与流式纯文本、明确的 `response.completed`、连续请求隔离和长流完整结束。
-- Codex CLI 0.144.1 经 Agent Eyes 调用真实 DeepSeek 上游。
+- Codex CLI 0.142.4 经 Agent Eyes 调用真实 DeepSeek 上游；本轮未认证 Codex Desktop。
 - 基础 PNG 图文请求进入现有视觉核心，并经 MiniMax + DeepSeek 返回结果。
-- Responses 函数工具定义会转换为 Chat Completions 上游可接受的结构。
+- Responses function 工具已完成定义输入、结构化调用输出、参数分片合并、call ID 对应、工具结果回传、并行调用合并和 DeepSeek reasoning 续接。
+- 已验证目录列举、文件读取、文本搜索、文件写入、命令执行、测试失败后修复重跑、工具失败恢复、8 轮连续会话与下一轮状态恢复。
 - `/v1/chat/completions`、`/v1/models`、`/v1/health` 和 ZCode 回归保持通过。
 
-当前限制：Codex Desktop 未单独认证；Responses 的 namespace、web search、端到端工具调用、高级状态续接和长会话尚未完整认证。不要把当前状态视为完整 Responses API 实现。
+当前限制：仅支持 function tools；hosted tools、namespace tools 和 web search 不支持。Codex Desktop、GLM、`previous_response_id`、超长会话和多图压力测试仍未认证。当前是 Agent 工作流 beta，不是完整 Responses API 或广泛生产就绪支持。工具失败优先查看 `%USERPROFILE%\.agent-eyes\responses_errors.log`，需要事件序列时设置 `AGENT_EYES_DEBUG_RESPONSES=1` 后查看 `responses_debug.log`。
 
 ## 11. Provider 配置说明
 

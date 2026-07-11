@@ -67,10 +67,34 @@ def responses_request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     if isinstance(raw_input, str):
         messages.append({"role": "user", "content": raw_input})
     elif isinstance(raw_input, list):
+        pending_reasoning = ""
+        pending_assistant: dict[str, Any] | None = None
         for item in raw_input:
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                pending_reasoning = _extract_reasoning_text(item)
+                continue
             msg = _input_item_to_message(item)
+            if msg is None:
+                continue
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                if pending_assistant is None:
+                    pending_assistant = msg
+                else:
+                    pending_assistant["tool_calls"].extend(msg["tool_calls"])
+                if pending_reasoning:
+                    pending_assistant["reasoning_content"] = pending_reasoning
+                    pending_reasoning = ""
+                continue
+            if pending_assistant is not None:
+                messages.append(pending_assistant)
+                pending_assistant = None
             if msg is not None:
+                if pending_reasoning and msg.get("role") == "assistant":
+                    msg["reasoning_content"] = pending_reasoning
+                    pending_reasoning = ""
                 messages.append(msg)
+        if pending_assistant is not None:
+            messages.append(pending_assistant)
 
     # If still empty, fall back to empty user message (Router will 400).
     if not messages:
@@ -80,6 +104,7 @@ def responses_request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
         "model": model,
         "messages": messages,
         "stream": bool(body.get("stream", False)),
+        "_preserve_reasoning": True,
     }
     # max_output_tokens (Responses API) -> max_completion_tokens (our kwarg).
     if body.get("max_output_tokens") is not None:
@@ -166,6 +191,20 @@ def _extract_text_from_item(item: Any) -> str:
     return ""
 
 
+def _extract_reasoning_text(item: dict[str, Any]) -> str:
+    """提取需要随工具调用回传给 DeepSeek 的推理内容。"""
+    parts = item.get("summary") or item.get("content") or []
+    if isinstance(parts, str):
+        return parts
+    if not isinstance(parts, list):
+        return ""
+    return "\n".join(
+        str(part.get("text") or part.get("content") or "")
+        for part in parts
+        if isinstance(part, dict) and (part.get("text") or part.get("content"))
+    )
+
+
 def _input_item_to_message(item: Any) -> dict[str, Any] | None:
     """Convert one Responses-API input item to a chat message dict.
 
@@ -178,6 +217,35 @@ def _input_item_to_message(item: Any) -> dict[str, Any] | None:
     if isinstance(item, str):
         return {"role": "user", "content": item}
     if not isinstance(item, dict):
+        return None
+
+    item_type = item.get("type")
+    if item_type == "function_call":
+        name = item.get("name")
+        call_id = item.get("call_id") or item.get("id")
+        arguments = item.get("arguments", "{}")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        if isinstance(name, str) and name and isinstance(call_id, str) and call_id:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": str(arguments)},
+                    }
+                ],
+            }
+        return None
+    if item_type == "function_call_output":
+        call_id = item.get("call_id")
+        output = item.get("output", "")
+        if not isinstance(output, str):
+            output = json.dumps(output, ensure_ascii=False)
+        if isinstance(call_id, str) and call_id:
+            return {"role": "tool", "tool_call_id": call_id, "content": output}
         return None
 
     role = str(item.get("role") or "user")
@@ -224,6 +292,13 @@ def shape_responses_non_stream(resp, model_name: str) -> dict[str, Any]:
     # Responses API output is an array of output items; the main one is a
     # message with a content array of text parts.
     output: list[dict[str, Any]] = []
+    normalized_calls = _normalized_tool_calls(
+        getattr(resp, "tool_calls", None), getattr(resp, "function_call", None)
+    )
+    if normalized_calls and getattr(resp, "reasoning", None):
+        output.append(_responses_reasoning_item(str(resp.reasoning)))
+    for call in normalized_calls:
+        output.append(_responses_function_item(call, status="completed"))
     if text:
         output.append(
             {
@@ -234,16 +309,8 @@ def shape_responses_non_stream(resp, model_name: str) -> dict[str, Any]:
                 "content": [{"type": "output_text", "text": text}],
             }
         )
-    # Include reasoning if present (Codex can surface it).
-    if getattr(resp, "reasoning", None):
-        output.append(
-            {
-                "type": "reasoning",
-                "id": "rs_" + uuid.uuid4().hex[:24],
-                "summary": [{"type": "summary_text", "text": resp.reasoning}],
-            }
-        )
-
+    if not normalized_calls and getattr(resp, "reasoning", None):
+        output.append(_responses_reasoning_item(str(resp.reasoning)))
     usage = resp.usage or {}
     return {
         "id": resp_id,
@@ -258,6 +325,74 @@ def shape_responses_non_stream(resp, model_name: str) -> dict[str, Any]:
             "total_tokens": int(usage.get("total_tokens", 0)),
         },
     }
+
+
+def _normalized_tool_calls(tool_calls: Any, function_call: Any = None) -> list[dict[str, str]]:
+    """统一 Chat Completions 工具调用，保留调用编号。"""
+    raw_calls = tool_calls if isinstance(tool_calls, list) else []
+    if not raw_calls and isinstance(function_call, dict):
+        raw_calls = [{"id": "call_" + uuid.uuid4().hex[:24], "function": function_call}]
+    normalized: list[dict[str, str]] = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            continue
+        function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        arguments = function.get("arguments", "{}")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        call_id = raw.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = "call_" + uuid.uuid4().hex[:24]
+        normalized.append(
+            {"call_id": call_id, "name": name, "arguments": str(arguments)}
+        )
+    return normalized
+
+
+def _responses_function_item(call: dict[str, str], status: str) -> dict[str, Any]:
+    """生成 Codex 可执行的 Responses function_call 项。"""
+    return {
+        "id": "fc_" + uuid.uuid4().hex[:24],
+        "type": "function_call",
+        "status": status,
+        "call_id": call["call_id"],
+        "name": call["name"],
+        "arguments": call["arguments"],
+    }
+
+
+def _responses_reasoning_item(reasoning: str) -> dict[str, Any]:
+    """生成可在下一轮回传的 Responses reasoning 项。"""
+    return {
+        "id": "rs_" + uuid.uuid4().hex[:24],
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": reasoning}],
+    }
+
+
+def _merge_stream_tool_calls(
+    buffers: dict[int, dict[str, str]], raw_calls: Any
+) -> None:
+    """按 index 合并流式工具名称和参数片段。"""
+    if not isinstance(raw_calls, list):
+        return
+    for position, raw in enumerate(raw_calls):
+        if not isinstance(raw, dict):
+            continue
+        index = raw.get("index") if isinstance(raw.get("index"), int) else position
+        current = buffers.setdefault(
+            index, {"call_id": "", "name": "", "arguments": ""}
+        )
+        if raw.get("id"):
+            current["call_id"] = str(raw["id"])
+        function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
+        if function.get("name"):
+            current["name"] += str(function["name"])
+        if function.get("arguments"):
+            current["arguments"] += str(function["arguments"])
 
 
 # ---------------------------------------------------------------------------
@@ -467,35 +602,7 @@ def responses_sse_stream(
         },
     )
 
-    # ---- 3. output_item.added + content_part.added (early) ----
-    yield _sse(
-        "response.output_item.added",
-        {
-            "type": "response.output_item.added",
-            "sequence_number": _next_seq(),
-            "output_index": 0,
-            "item": {
-                "id": msg_id,
-                "type": "message",
-                "status": "in_progress",
-                "role": "assistant",
-                "content": [],
-            },
-        },
-    )
-    yield _sse(
-        "response.content_part.added",
-        {
-            "type": "response.content_part.added",
-            "sequence_number": _next_seq(),
-            "item_id": msg_id,
-            "output_index": 0,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": "", "annotations": []},
-        },
-    )
-
-    # ---- 4. Consume the shared Router stream in a background thread. ----
+    # ---- 3. Consume the shared Router stream in a background thread. ----
     # The queue lets this adapter send heartbeats while the provider is waiting
     # without replacing Router.handle_stream's cleanup and per-turn isolation.
     text = ""
@@ -506,6 +613,43 @@ def responses_sse_stream(
     stream_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
     stop_event = threading.Event()
     router_stream = None
+    text_started = False
+    tool_call_buffers: dict[int, dict[str, str]] = {}
+    reasoning_text = ""
+
+    def _text_start_events() -> list[str]:
+        nonlocal text_started
+        if text_started:
+            return []
+        text_started = True
+        return [
+            _sse(
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "sequence_number": _next_seq(),
+                    "output_index": 0,
+                    "item": {
+                        "id": msg_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    },
+                },
+            ),
+            _sse(
+                "response.content_part.added",
+                {
+                    "type": "response.content_part.added",
+                    "sequence_number": _next_seq(),
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                },
+            ),
+        ]
 
     def _text_delta(delta_text: str) -> str:
         return _sse(
@@ -523,6 +667,7 @@ def responses_sse_stream(
     if fake_ok:
         text = "ok"
         _diag_log("FAKE_OK: skipping providers, returning 'ok'")
+        yield from _text_start_events()
         yield _text_delta(text)
     else:
         inner_request = dict(request)
@@ -572,12 +717,28 @@ def responses_sse_stream(
                     fail_msg = str(delta["error"])
                     fail_layer = str(delta.get("error_kind") or "provider_error")
                     break
+                if delta.get("tool_calls"):
+                    _merge_stream_tool_calls(tool_call_buffers, delta["tool_calls"])
+                if delta.get("reasoning"):
+                    reasoning_text += str(delta["reasoning"])
+                if delta.get("function_call"):
+                    legacy = delta["function_call"]
+                    if isinstance(legacy, dict):
+                        current = tool_call_buffers.setdefault(
+                            0, {"call_id": "", "name": "", "arguments": ""}
+                        )
+                        current["call_id"] = current["call_id"] or (
+                            "call_" + uuid.uuid4().hex[:24]
+                        )
+                        current["name"] += str(legacy.get("name") or "")
+                        current["arguments"] += str(legacy.get("arguments") or "")
                 delta_text = delta.get("content")
                 if delta.get("progress"):
                     delta_text = str(delta["progress"]) + "\n"
                 if delta_text:
                     delta_text = str(delta_text)
                     text += delta_text
+                    yield from _text_start_events()
                     yield _text_delta(delta_text)
                 if delta.get("usage"):
                     usage = delta["usage"]
@@ -590,7 +751,7 @@ def responses_sse_stream(
         else:
             _diag_log(f"OK text_len={len(text)} usage={usage}")
 
-    # ---- 5. error path ----
+    # ---- 4. error path ----
     if failed:
         _failed_resp = _response_obj("failed")
         _failed_resp["error"] = {
@@ -615,59 +776,137 @@ def responses_sse_stream(
             _diag_log("SENT [DONE] (error path)")
         return
 
-    # ---- 6. output_text.done ----
-    yield _sse(
-        "response.output_text.done",
-        {
-            "type": "response.output_text.done",
-            "sequence_number": _next_seq(),
-            "item_id": msg_id,
-            "output_index": 0,
-            "content_index": 0,
-            "text": text,
-        },
-    )
-
-    # ---- 7. content_part.done ----
-    yield _sse(
-        "response.content_part.done",
-        {
-            "type": "response.content_part.done",
-            "sequence_number": _next_seq(),
-            "item_id": msg_id,
-            "output_index": 0,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": text, "annotations": []},
-        },
-    )
-
-    # ---- 8. output_item.done ----
-    yield _sse(
-        "response.output_item.done",
-        {
-            "type": "response.output_item.done",
-            "sequence_number": _next_seq(),
-            "output_index": 0,
-            "item": {
-                "id": msg_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
+    # ---- 5. 完成文本或函数调用输出 ----
+    completed_output: list[dict[str, Any]] = []
+    normalized_calls = [
+        call
+        for _, call in sorted(tool_call_buffers.items())
+        if call.get("name")
+    ]
+    if reasoning_text and normalized_calls:
+        reasoning_item = _responses_reasoning_item(reasoning_text)
+        yield _sse(
+            "response.output_item.added",
+            {
+                "type": "response.output_item.added",
+                "sequence_number": _next_seq(),
+                "output_index": 0,
+                "item": reasoning_item,
             },
-        },
-    )
+        )
+        yield _sse(
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "sequence_number": _next_seq(),
+                "output_index": 0,
+                "item": reasoning_item,
+            },
+        )
+        completed_output.append(reasoning_item)
+    output_offset = len(completed_output)
+    for index, call in enumerate(normalized_calls, start=output_offset):
+        call["call_id"] = call.get("call_id") or (
+            "call_" + uuid.uuid4().hex[:24]
+        )
+        call["arguments"] = call.get("arguments") or "{}"
+        item = _responses_function_item(call, status="in_progress")
+        yield _sse(
+            "response.output_item.added",
+            {
+                "type": "response.output_item.added",
+                "sequence_number": _next_seq(),
+                "output_index": index,
+                "item": item,
+            },
+        )
+        yield _sse(
+            "response.function_call_arguments.delta",
+            {
+                "type": "response.function_call_arguments.delta",
+                "sequence_number": _next_seq(),
+                "item_id": item["id"],
+                "output_index": index,
+                "delta": call["arguments"],
+            },
+        )
+        yield _sse(
+            "response.function_call_arguments.done",
+            {
+                "type": "response.function_call_arguments.done",
+                "sequence_number": _next_seq(),
+                "item_id": item["id"],
+                "output_index": index,
+                "arguments": call["arguments"],
+            },
+        )
+        item["status"] = "completed"
+        yield _sse(
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "sequence_number": _next_seq(),
+                "output_index": index,
+                "item": item,
+            },
+        )
+        completed_output.append(item)
 
-    # ---- 9. response.completed ----
+    if not normalized_calls:
+        yield from _text_start_events()
+        yield _sse(
+            "response.output_text.done",
+            {
+                "type": "response.output_text.done",
+                "sequence_number": _next_seq(),
+                "item_id": msg_id,
+                "output_index": 0,
+                "content_index": 0,
+                "text": text,
+            },
+        )
+        yield _sse(
+            "response.content_part.done",
+            {
+                "type": "response.content_part.done",
+                "sequence_number": _next_seq(),
+                "item_id": msg_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": text, "annotations": []},
+            },
+        )
+        message_item = {
+            "id": msg_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        yield _sse(
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "sequence_number": _next_seq(),
+                "output_index": 0,
+                "item": message_item,
+            },
+        )
+        completed_output.append(message_item)
+
+    # ---- 6. response.completed ----
     completed_usage = {
         "input_tokens": int(usage.get("prompt_tokens", 0)),
         "output_tokens": int(usage.get("completion_tokens", 0)),
         "total_tokens": int(usage.get("total_tokens", 0)),
     }
+    completed_response = _response_obj("completed", text=text, usage=completed_usage)
+    completed_response["output"] = completed_output
+    completed_response["output_text"] = text if not normalized_calls else ""
     completed_data = {
         "type": "response.completed",
         "sequence_number": _next_seq(),
-        "response": _response_obj("completed", text=text, usage=completed_usage),
+        "response": completed_response,
     }
     yield _sse("response.completed", completed_data)
     _diag_log(
@@ -675,10 +914,10 @@ def responses_sse_stream(
         f"seq={completed_data['sequence_number']} "
         f"response.status={completed_data['response']['status']} "
         f"response.output_text={completed_data['response']['output_text']!r} "
-        f"output[0].status={completed_data['response']['output'][0]['status']}"
+        f"output_count={len(completed_output)}"
     )
 
-    # ---- 10. [DONE] (optional, controlled by AGENT_EYES_RESPONSES_SEND_DONE) ----
+    # ---- 7. [DONE] (optional, controlled by AGENT_EYES_RESPONSES_SEND_DONE) ----
     if send_done:
         yield "data: [DONE]\n\n"
         _diag_log("SENT [DONE] (success path)")

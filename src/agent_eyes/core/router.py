@@ -830,7 +830,11 @@ class Router:
             self.logger.debug("pseudo_tool_call_blocked route=non_stream")
         return RoutedResponse(
             content=safe_content,
-            reasoning=res.reasoning if self.settings.main.enable_reasoning else None,
+            reasoning=(
+                res.reasoning
+                if self.settings.main.enable_reasoning or request.get("_preserve_reasoning")
+                else None
+            ),
             usage=res.usage,
             finish_reason=res.finish_reason,
             model=model,
@@ -1095,7 +1099,11 @@ class Router:
                     ):
                         state.first_token_received = True
                     # Only forward reasoning if the user enabled passthrough.
-                    if "reasoning" in delta and not self.settings.main.enable_reasoning:
+                    if (
+                        "reasoning" in delta
+                        and not self.settings.main.enable_reasoning
+                        and not request.get("_preserve_reasoning")
+                    ):
                         delta = {k: v for k, v in delta.items() if k != "reasoning"}
                     yield delta
                     state.pending_delta = None

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 _ROOT = Path(__file__).resolve().parent.parent
 _SRC = _ROOT / "src"
@@ -217,6 +218,104 @@ def test_responses_tool_conversion():
         "type": "function", "function": {"name": "shell_command"}
     })
     R.check("parallel_tool_calls保留", converted.get("parallel_tool_calls") is False)
+
+
+def test_responses_tool_result_conversion():
+    print("[6c] function_call 与 function_call_output 可往返")
+    from agent_eyes.gateway.responses import responses_request_to_chat
+    converted = responses_request_to_chat({
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_read_1",
+                "name": "read_file",
+                "arguments": "{\"path\":\"README.md\"}",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_read_1",
+                "output": "file body",
+            },
+        ]
+    })
+    messages = converted["messages"]
+    R.check("函数调用转为assistant工具消息", messages[0]["role"] == "assistant")
+    R.check("调用编号保留", messages[0]["tool_calls"][0]["id"] == "call_read_1")
+    R.check("工具结果转为tool消息", messages[1]["role"] == "tool")
+    R.check("结果调用编号对应", messages[1]["tool_call_id"] == "call_read_1")
+    R.check("结果正文保留", messages[1]["content"] == "file body")
+
+    parallel = responses_request_to_chat({
+        "input": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan"}]},
+            {"type": "function_call", "call_id": "call_a", "name": "read_file", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_b", "name": "run_test", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_a", "output": "ok"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "failed"},
+        ]
+    })["messages"]
+    R.check("并行调用合并为一条assistant消息", len(parallel[0]["tool_calls"]) == 2)
+    R.check("推理内容绑定并行调用", parallel[0]["reasoning_content"] == "plan")
+    R.check("并行结果紧随调用消息", [m["tool_call_id"] for m in parallel[1:]] == ["call_a", "call_b"])
+
+
+def test_responses_tool_output_nonstream():
+    print("[6d] 非流式结构化工具调用不降级为文本")
+    from agent_eyes.gateway.responses import shape_responses_non_stream
+    resp = SimpleNamespace(
+        content="",
+        reasoning=None,
+        usage={},
+        tool_calls=[{
+            "id": "call_shell_1",
+            "type": "function",
+            "function": {"name": "shell_command", "arguments": "{\"command\":\"pwd\"}"},
+        }],
+        function_call=None,
+    )
+    shaped = shape_responses_non_stream(resp, "agent-eyes-main-vision")
+    item = shaped["output"][0]
+    R.check("输出类型为function_call", item["type"] == "function_call")
+    R.check("输出调用编号正确", item["call_id"] == "call_shell_1")
+    R.check("输出函数名称正确", item["name"] == "shell_command")
+    R.check("未伪装普通文本", not any(x.get("type") == "message" for x in shaped["output"]))
+
+
+def test_responses_tool_output_stream():
+    print("[6e] 流式参数分片合并并正常完成")
+    from agent_eyes.gateway.responses import responses_sse_stream
+
+    class ToolRouter:
+        def resolve_route(self, request):
+            return "vision_to_main"
+
+        def handle_stream(self, request):
+            yield {"tool_calls": [{
+                "index": 0,
+                "id": "call_write_1",
+                "type": "function",
+                "function": {"name": "write_", "arguments": "{\"path\":"},
+            }]}
+            yield {"tool_calls": [{
+                "index": 0,
+                "function": {"name": "file", "arguments": "\"a.txt\"}"},
+            }]}
+            yield {"finish_reason": "tool_calls", "usage": {}}
+
+    raw = "".join(responses_sse_stream(
+        ToolRouter(), {"messages": [{"role": "user", "content": "write"}]}, "model"
+    ))
+    blocks = [block for block in raw.split("\n\n") if "data: {" in block]
+    events = [json.loads(block.split("data: ", 1)[1]) for block in blocks]
+    completed = next(event for event in events if event["type"] == "response.completed")
+    item = completed["response"]["output"][0]
+    R.check("流式输出类型为function_call", item["type"] == "function_call")
+    R.check("流式函数名称已合并", item["name"] == "write_file")
+    R.check("流式参数已合并", item["arguments"] == "{\"path\":\"a.txt\"}")
+    R.check("流式调用编号保留", item["call_id"] == "call_write_1")
+    R.check("有参数完成事件", "response.function_call_arguments.done" in raw)
+    R.check("有最终完成事件", "response.completed" in raw)
+    R.check("完成事件先于DONE", raw.index("response.completed") < raw.index("data: [DONE]"))
 
 
 def test_responses_error():
@@ -464,6 +563,12 @@ def main() -> int:
     test_responses_array_input()
     print()
     test_responses_tool_conversion()
+    print()
+    test_responses_tool_result_conversion()
+    print()
+    test_responses_tool_output_nonstream()
+    print()
+    test_responses_tool_output_stream()
     print()
     test_responses_error()
     print()
