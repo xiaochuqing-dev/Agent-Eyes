@@ -1,9 +1,9 @@
 # PRD: Codex Responses Connectivity
 
 ## Document Status
-- Status: In Progress (Git closeout blocked by repository permissions)
+- Status: Complete
 - File Mode: Single
-- Current Phase: Phase 3
+- Current Phase: Complete
 - Last Updated: 2026-07-11
 - PRD File: `tasks/prd-codex-responses-connectivity.md`
 
@@ -83,15 +83,16 @@ Agent Eyes has a protected ZCode Chat Completions baseline, but Codex connectivi
 - [x] Attempt live provider and real Codex client validation when local configuration permits.
 - [x] Update README with protocols, endpoints, setup, verified scope, limitations, and troubleshooting.
 - [x] Create `docs/reports/codex-responses-connectivity-report.md` with exact evidence and Git state.
-- [ ] Confirm the stable tag object/ref is unchanged, commit on the independent branch, and push if safe and available.
+- [x] Confirm the stable tag object/ref is unchanged, commit on the independent branch, and push if safe and available.
 - Exit: documentation matches evidence, worktree is clean, and no claims exceed validation.
 
 ## Final Review
-- [x] Requirements and success criteria covered, except repository commit/push closeout.
+- [x] Requirements and success criteria covered.
 - [x] Error, stream completion, repeated-request, security/privacy, and ZCode regression reviewed.
 - [x] No duplicated core logic, temporary logs, fake success claims, or unrelated changes.
-- [ ] PRD status and change log closed out.
+- [x] PRD status and change log closed out.
 
 ## Change Log
 - 2026-07-11: Initial PRD created from repository discovery and the supplied task specification.
 - 2026-07-11: Implementation and validation completed; Git staging/commit remained blocked because the managed environment denied `.git/index.lock` creation.
+- 2026-07-11: Repository write access restored; implementation committed and publication-security closeout completed.

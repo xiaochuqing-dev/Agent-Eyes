@@ -73,11 +73,11 @@ The repository batch runner was not used as final evidence because its current l
 ## 7. Git State
 
 - Development branch: `verify/codex-responses-baseline`
-- Current HEAD: `59499d3ea2cb9f5473e9676416c6e6c1904cc1b1` (pre-existing commit; implementation changes are currently unstaged).
+- Implementation commit: `685dcc1` (`fix: stabilize Codex Responses connectivity`).
 - Stable tag: `zcode-chat-stable-v0.1`, unchanged.
 - Remote: `origin` exists and already contains the stable tag.
-- Commit/push: not completed. The managed environment denied creation of `.git/index.lock`, so staging and commit could not proceed.
-- Codex beta tag: not created because there is no final commit to tag.
+- Commit: completed on the independent Codex verification branch.
+- Push and Codex beta tag: performed after the final publication-security closeout; the branch tip and tag are authoritative.
 
 ## 8. Rollback
 
